@@ -1,0 +1,16 @@
+.design-analysis, .diagnosis-panel article, .diagnosis-preview { padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.design-analysis { display: grid; gap: 8px; margin: 8px 0 0 34px; font-size: 12px; }
+.design-analysis fieldset { min-width: 0; display: grid; gap: 5px; border: 1px solid var(--line); border-radius: var(--radius); padding: 7px; }
+.design-analysis legend { font-weight: 650; padding: 0 3px; }
+.design-analysis blockquote { padding: 4px 7px; background: var(--inset); border-left: 2px solid var(--edge); }
+.design-analysis textarea { padding: 6px; border: 1px solid var(--line); border-radius: var(--radius); }
+.design-analysis select { width: 100%; }
+.diagnosis-panel { display: grid; align-content: start; gap: 12px; padding: 18px; }
+.diagnosis-panel h1 { font-size: 20px; font-weight: 700; margin-bottom: 6px; }
+.diagnosis-panel h2 { font-size: 15px; font-weight: 660; }
+.diagnosis-panel article, .diagnosis-preview { display: grid; gap: 7px; }
+.diagnosis-panel dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 10px; }
+.diagnosis-panel dd { margin: 0; }
+.diagnosis-panel dt { font-weight: 660; }
+.diagnosis-filters { display: flex; flex-wrap: wrap; gap: 5px; }
+.diagnosis-preview pre { max-height: 220px; overflow: auto; background: var(--inset); padding: 8px; }
