@@ -17,7 +17,6 @@ const tabs = [
   { name: '데이터', icon: Table2 },
   { name: '진단', icon: CircleAlert },
 ] as const
-const examples = ['학교 출결 관리', '온라인 쇼핑몰', '도서관 대출 관리']
 const draftExamples = ['현재 테이블 구조 설명해 줘', '테이블 간 관계 설명해 줘', '설계에서 개선할 점을 알려 줘']
 const builtExamples = ['테이블 구조 설명해 줘', '데이터 현황 알려 줘', '테이블 간 관계 설명해 줘']
 const AssistantMessage = lazy(() => import('@/components/AssistantMessage').then(module => ({ default: module.AssistantMessage })))
@@ -98,7 +97,7 @@ export default function App() {
     ? 'loading' : design.tables.length ? 'draft' : 'new'
   const emptyChat = {
     none: { title: '어떤 데이터베이스를 구상하고 있나요?', description: '프로젝트를 만들면 대화를 시작할 수 있어요.', examples: [] },
-    new: { title: '어떤 데이터베이스를 구상하고 있나요?', description: '목적이나 필요한 데이터를 이야기해 주세요.', examples },
+    new: { title: '어떤 데이터베이스를 구상하고 있나요?', description: '목적이나 필요한 데이터를 이야기해 주세요.', examples: [] },
     draft: { title: '데이터베이스 설계를 이어가 볼까요?', description: '테이블 구조를 수정하거나 데이터베이스 설계를 구체화할 수 있어요.', examples: draftExamples },
     built: { title: '데이터베이스에 대해 무엇이 궁금한가요?', description: '현재 데이터베이스의 구조를 분석하거나 데이터를 조회하고 관리할 수 있어요.', examples: builtExamples },
     loading: { title: '프로젝트 상태 확인 중', description: '', examples: [] },
@@ -437,7 +436,7 @@ export default function App() {
             {emptyChat.description && <p className="muted">{emptyChat.description}</p>}
             {!!emptyChat.examples.length && <div className="examples">{emptyChat.examples.map(example => <Button key={example} size="default" variant="outline"
               onClick={() => {
-                setDraft(emptyChatMode === 'new' ? example + '용 데이터베이스를 구상하고 있어요.' : example)
+                setDraft(example)
                 composer.current?.focus()
               }}>{example}</Button>)}</div>}
           </div>}
