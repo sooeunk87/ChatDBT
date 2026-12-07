@@ -7,14 +7,17 @@ import sqlite3
 import tempfile
 import time
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
 from pydantic import Field
 
-from backend.design import Design, Scalar, Shape, compile_sql, identifier, validate_design
+from backend.design import Design, Scalar, Shape
+from backend.sqlite_dialect import compile_sql, identifier, validate_design
+from backend.import_types import comparison_sql, convert_value, is_exact_text
 from backend.migration import migration_plan
 
 MAX_ROWS = 100
@@ -22,12 +25,20 @@ MAX_BYTES = 512_000
 MAX_SQL = 16_000
 MAX_BATCH = 100
 INTERNAL = {"_chatdbt_state", "_chatdbt_receipts"}
-FUNCTIONS = set("""abs avg count coalesce date datetime glob group_concat ifnull iif instr
+FUNCTIONS = set("""abs avg char count coalesce date datetime glob group_concat ifnull iif instr
     julianday length like lower ltrim max min nullif printf replace round rtrim strftime
     substr substring sum time total trim typeof unixepoch upper concat concat_ws row_number
     rank dense_rank lag lead first_value last_value ntile json_extract json_array_length
     json_type json_valid""".split())
 READ_ONLY_FUNCTIONS = {"date", "datetime", "julianday", "strftime", "time", "unixepoch"}
+
+
+def publish_sqlite(source, destination):
+    """Publish on one volume without replacing an existing database."""
+    if os.name == "nt":
+        os.rename(source, destination)
+    else:
+        os.link(source, destination)
 
 
 class DataError(ValueError):
@@ -91,6 +102,8 @@ def values_map(items):
 
 
 def safe_value(value):
+    if isinstance(value, (Decimal, date)):
+        return str(value)
     if isinstance(value, bytes):
         return {"blob_bytes": len(value)}
     if type(value) is int and not -(2**53 - 1) <= value <= 2**53 - 1:
@@ -100,11 +113,11 @@ def safe_value(value):
     return value
 
 
-def rows_result(cursor, limit=MAX_ROWS, max_bytes=MAX_BYTES):
+def rows_result(cursor, limit=MAX_ROWS, max_bytes=MAX_BYTES, *, encode=safe_value):
     columns = [column[0] for column in cursor.description]
     rows, size, truncated = [], 0, False
     for raw in cursor:
-        row = [safe_value(value) for value in raw]
+        row = [encode(value) for value in raw]
         size += len(json.dumps(row, ensure_ascii=False).encode())
         if size > max_bytes or len(rows) == limit:
             truncated = True
@@ -171,6 +184,13 @@ class ProjectData:
             "SELECT version,built_at,revision,design FROM _chatdbt_state").fetchone()
         return dict(built_version=version, built_at=built, revision=revision), Design.model_validate_json(snapshot)
 
+    def built_snapshot(self, project_id):
+        with self.connect(project_id) as db:
+            return self.state(db)
+
+    def has_database(self, project_id):
+        return self.path(project_id).is_file()
+
     def status(self, project_id, version):
         if not self.path(project_id).is_file():
             return dict(status="unbuilt", design_version=version, built_version=None, built_at=None, revision=None)
@@ -199,7 +219,7 @@ class ProjectData:
                 db.execute("INSERT INTO _chatdbt_state VALUES(?,?,0,?)",
                            (version, datetime.now(timezone.utc).isoformat(), design.model_dump_json()))
             try:
-                os.link(tmp, path)
+                publish_sqlite(tmp, path)
             except FileExistsError as exc:
                 raise DataError("이미 구축된 DB가 있습니다.", 409) from exc
         except (OSError, sqlite3.Error) as exc:
@@ -232,9 +252,12 @@ class ProjectData:
         result = []
         for table in design.tables:
             name = identifier(table.name)
-            info = db.execute(f"PRAGMA table_info({name})").fetchall()
+            info = db.execute(f"PRAGMA table_xinfo({name})").fetchall()
+            sources = {col.name: col.source.model_dump() for col in table.columns if col.source}
             result.append(dict(name=table.name, columns=[
-                dict(name=row[1], type=row[2], nullable=not row[3], default=row[4], pk=row[5]) for row in info],
+                dict(name=row[1], type=row[2], nullable=not row[3], default=row[4], pk=row[5],
+                     **({"source": sources[row[1]]} if row[1] in sources else {}),
+                     **({"read_only": True} if row[6] in (2, 3) else {})) for row in info],
                 primary_key=[row[1] for row in sorted(info, key=lambda row: row[5]) if row[5]]))
         return result
 
@@ -266,6 +289,17 @@ class ProjectData:
         values, key = values_map(change.values), values_map(change.key)
         if not values.keys() <= columns.keys():
             raise DataError("실제 DB에 없는 컬럼이 포함되어 있습니다.")
+        if any(col.get("read_only") and col["name"] in values for col in table["columns"]):
+            raise DataError("생성 컬럼은 직접 수정할 수 없습니다.")
+        _, design = self.state(db)
+        specs = {col.name: col for table_spec in design.tables if table_spec.name == change.table for col in table_spec.columns}
+        try:
+            for inputs in (values, key):
+                for name, value in inputs.items():
+                    if name in specs:
+                        inputs[name] = convert_value(specs[name], value)
+        except ValueError as exc:
+            raise DataError(str(exc)) from exc
         for column, value in values.items():
             datatype = columns[column]
             if value is None:
@@ -399,7 +433,8 @@ class ProjectData:
             if not primary_key:
                 raise DataError("행을 식별하려면 기본키가 필요합니다.")
             conditions, params = [], []
-            columns = {column["name"] for column in table["columns"]}
+            _, built = self.state(db)
+            columns = {col.name: col for spec in built.tables if spec.name == matching.table for col in spec.columns}
             for item in matching.where:
                 if item.column not in columns:
                     raise DataError("조건에 실제 DB에 없는 컬럼이 포함되어 있습니다.")
@@ -410,8 +445,16 @@ class ProjectData:
                 elif item.value is None:
                     raise DataError("NULL 여부는 IS NULL 또는 IS NOT NULL로 지정하세요.")
                 else:
-                    expression += " ?"
-                    params.append(values_map([RowValue(column=item.column, value=item.value)])[item.column])
+                    col = columns[item.column]
+                    try:
+                        if is_exact_text(col):
+                            expression = comparison_sql(col, identifier(item.column), item.op, [item.value])
+                        else:
+                            expression += " ?"
+                            bound = values_map([RowValue(column=item.column, value=item.value)])[item.column]
+                            params.append(convert_value(col, bound))
+                    except ValueError as exc:
+                        raise DataError(str(exc)) from exc
                 conditions.append(expression)
             keys = ", ".join(map(identifier, primary_key))
             where = " AND ".join(conditions)
@@ -422,7 +465,9 @@ class ProjectData:
             if not rows:
                 raise DataError("조건에 해당하는 행이 없습니다.")
             try:
-                targets = [[RowValue(column=col, value=value) for col, value in zip(primary_key, row)] for row in rows]
+                targets = [[RowValue(column=col, value=str(value) if columns[col].source
+                                     and type(value) is int and abs(value) >= 2**53 else value)
+                            for col, value in zip(primary_key, row)] for row in rows]
             except ValueError as exc:
                 raise DataError("지원하지 않는 기본키 값을 포함한 행은 일괄 변경할 수 없습니다.") from exc
             changes = [RowChange(action=matching.action, table=matching.table, key=key, values=matching.values)

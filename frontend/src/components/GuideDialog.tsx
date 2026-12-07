@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import {
   ArrowLeft, ArrowRight, Check, ChevronRight, Code2, Database,
-  FileDown, FolderPlus, GitBranch, MessageSquare, PencilLine,
-  Play, Plus, ShieldCheck, Table2, X,
+  FileDown, FolderPlus, GitBranch, MessageSquare, Upload,
+  Play, ShieldCheck, Table2, X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import './guide.css'
@@ -38,19 +38,19 @@ const cards = [
   {
     category: 'Manage',
     title: ['데이터 관리도 대화하듯이.'],
-    description: ['데이터 등록, 수정, 삭제부터 가상 데이터 생성까지.', 'AI가 제안한 변경은 미리 확인한 후 실행해요.'],
+    description: ['데이터 등록, 수정, 삭제부터 가상 데이터 생성까지.', 'AI가 제안한 변경 사항을 확인한 후 안전하게 적용할 수 있어요.'],
     note: 'AI에게 일괄 처리를 요청하거나 데이터 탭에서 직접 편집할 수 있어요.',
   },
   {
     category: 'Explore',
-    title: ['데이터에게 질문해 보세요.'],
+    title: ['DBT에게 질문해 보세요.'],
     description: ['복잡한 SQL을 작성하지 않아도 괜찮아요.', '궁금한 내용을 물어보면 실제 데이터를 조회해 드려요.'],
-    note: 'SQL 탭에서는 쿼리를 직접 작성하고 실행할 수 있어요.',
+    note: 'SQL 탭에서는 쿼리를 직접 작성하고 실행할 수도 있어요.',
   },
   {
     category: 'Get started',
-    title: ['당신의 첫 데이터베이스를', '만들어 보세요.'],
-    description: ['새로운 프로젝트를 만들고 DBT에게 말을 걸어 보세요.', '직접 설계하거나 AI의 도움을 받는 것은 언제든 자유롭게 선택할 수 있어요.'],
+    title: ['이제, 시작해 볼까요?'],
+    description: ['새로운 데이터베이스를 설계하거나 기존 데이터베이스를 가져와 작업을 시작하세요.'],
   },
 ]
 
@@ -112,18 +112,16 @@ function BuildVisual() {
 }
 
 function ManageVisual() {
-  return <Board variant="manage" label="예시. 데이터 그리드의 새 행 한 개를 변경 미리보기에서 확인하고 사용자 승인 후 적용합니다.">
-    <div className="guide-sample-grid guide-reveal">
-      <strong><Table2 size={13} /> 학생 목록</strong>
-      <div><span>ID</span><span>이름</span><span>학급</span></div>
-      <div><span>01</span><span>김하늘</span><span>1반</span></div>
-      <div className="guide-new-row guide-reveal guide-delay-one"><span>02</span><span>이지우</span><span>1반</span><Plus size={13} /></div>
+  return <Board variant="manage" label="1학년 학생 10명을 추가해 줘. DBT가 학생 데이터 10건을 준비하고 Students에 추가할 10행을 미리 보여 줍니다.">
+    <div className="guide-query-sample">
+      <div className="guide-example-message guide-reveal"><MessageSquare size={14} />1학년 학생 10명을 추가해 줘.</div>
+      <p className="guide-example-reply guide-reveal guide-delay-one"><b>DBT</b> 학생 데이터 10건을 준비했어요.</p>
     </div>
     <ArrowRight className="guide-flow-arrow guide-reveal guide-delay-two" />
-    <div className="guide-preview-tile guide-reveal guide-delay-two">
+    <div className="guide-preview-tile guide-reveal guide-delay-three">
       <strong><ShieldCheck size={14} /> 변경 미리보기</strong>
-      <span>학생 데이터 1행 추가</span>
-      <small className="guide-reveal guide-delay-three"><Check size={13} /> 사용자 확인 후 적용</small>
+      <span>Students · 추가 데이터 10행</span>
+      <small><span>취소</span><span>적용</span></small>
     </div>
   </Board>
 }
@@ -132,25 +130,20 @@ function ExploreVisual() {
   return <Board variant="explore" label="예시. 이번 달 출석률 질문으로 실제 SQL 집계가 실행되고 20회 중 19회 출석, 출석률 95퍼센트가 표시됩니다.">
     <div className="guide-query-sample">
       <div className="guide-example-message guide-reveal"><MessageSquare size={14} />이번 달 출석률이 어떻게 돼?</div>
+      <p className="guide-example-reply guide-reveal guide-delay-one"><b>DBT</b> 이번 달 출석률은 95%입니다.</p>
       <div className="guide-query-code guide-reveal guide-delay-one"><Code2 size={14} /> <code>SELECT AVG(present) …</code></div>
     </div>
     <ArrowRight className="guide-flow-arrow guide-reveal guide-delay-two" />
     <div className="guide-query-result guide-reveal guide-delay-three">
-      <span><Table2 size={13} /> 조회 결과</span><strong>95<small>%</small></strong><span>20회 중 19회 출석</span>
+      <span><Table2 size={13} /> 이번 달 출석률</span><strong>95<small>%</small></strong><span>20회 중 19회 출석</span>
     </div>
   </Board>
 }
 
 function StartVisual() {
-  return <Board variant="start" label="새 프로젝트를 만든 뒤 직접 설계하거나 DBT에게 요청할 수 있습니다.">
-    <div className="guide-start-path guide-reveal"><FolderPlus /><span>새 프로젝트</span></div>
-    <span className="guide-bridge guide-reveal guide-delay-one" />
-    <div className="guide-orbit-core guide-reveal guide-delay-one"><Brand /><strong>ChatDBT</strong></div>
-    <span className="guide-bridge guide-reveal guide-delay-two" />
-    <div className="guide-start-options guide-reveal guide-delay-two">
-      <span><PencilLine size={14} />직접 설계</span>
-      <span><MessageSquare size={14} />DBT와 대화</span>
-    </div>
+  return <Board variant="start" label="새 프로젝트에서 처음부터 설계하거나 데이터베이스를 가져와 기존 데이터를 활용하세요.">
+    <div className="guide-flow-tile guide-reveal"><FolderPlus /><strong>새 프로젝트</strong><small>처음부터 설계하기</small></div>
+    <div className="guide-flow-tile guide-reveal guide-delay-one"><Upload /><strong>데이터베이스 가져오기</strong><small>기존 데이터 활용하기</small></div>
   </Board>
 }
 

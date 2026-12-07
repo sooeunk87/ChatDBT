@@ -1,8 +1,4 @@
-"""Project design model and deterministic SQLite compiler."""
-import math
-import re
-import sqlite3
-from contextlib import closing
+"""Project design model and editing operations."""
 from functools import reduce
 from operator import or_
 from typing import Literal
@@ -11,12 +7,25 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
 
+from backend import sqlite_dialect
+from backend.sqlite_dialect import identifier, literal
+
+
 class Shape(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
 Scalar = str | int | float | bool
-DataType = Literal["INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC"]
+DataType = Literal["INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC", "INT", "BIGINT", "DECIMAL", "VARCHAR", "DATE", "DATETIME", "BOOLEAN"]
+
+
+class NativeColumn(Shape):
+    length: int | None = None
+    precision: int | None = None
+    scale: int | None = None
+    unsigned: bool = False
+    auto_increment: bool = False
+    current_timestamp: bool = False
 
 
 class ColumnSpec(Shape):
@@ -26,10 +35,28 @@ class ColumnSpec(Shape):
     not_null: bool = False
     unique: bool = False
     default: Scalar | None = None
+    native: NativeColumn | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class SourceColumn(Shape):
+    type: str
+    length: int | None = None
+    precision: int | None = None
+    scale: int | None = None
+    unsigned: bool = False
+    choices: list[str] = Field(default_factory=list, max_length=80)
+    charset: str | None = None
+    collation: str | None = None
+    default_expression: Literal["CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME"] | None = None
+    on_update_current_timestamp: bool = False
+    default_expression_precision: int | None = Field(default=None, ge=0, le=6, exclude_if=lambda value: value is None)
+    generated_if_null: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    on_update_precision: int | None = Field(default=None, ge=0, le=6, exclude_if=lambda value: value is None)
 
 
 class Column(ColumnSpec):
     id: str
+    source: SourceColumn | None = Field(default=None, exclude_if=lambda value: value is None)
     explicit_default_null: bool = False
 
 
@@ -40,6 +67,7 @@ class ColumnPatch(Shape):
     not_null: bool | None = None
     unique: bool | None = None
     default: Scalar | None = None
+    native: NativeColumn | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class Check(Shape):
@@ -66,6 +94,12 @@ class Index(Shape):
     unique: bool = False
 
 
+class IndexSpec(Shape):
+    name: str
+    columns: list[str]
+    unique: bool = False
+
+
 class Table(Shape):
     id: str
     name: str
@@ -76,6 +110,9 @@ class Table(Shape):
     checks: list[Check] = Field(default_factory=list, max_length=64)
     foreign_keys: list[ForeignKey] = Field(default_factory=list, max_length=64)
     indexes: list[Index] = Field(default_factory=list, max_length=64)
+    source_charset: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    source_collation: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    imported_checks: list[list] = Field(default_factory=list, max_length=64, exclude_if=lambda value: not value)
     imported: bool = False
     autoincrement: bool = False
 
@@ -84,128 +121,12 @@ class Design(Shape):
     tables: list[Table] = Field(default_factory=list, max_length=80)
 
 
-def identifier(name):
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", name) or name.lower().startswith("sqlite_"):
-        raise ValueError(f"지원하지 않는 SQLite 식별자: {name}")
-    return '"' + name + '"'
-
-
-def literal(column, value):
-    if column.type == "TEXT" and type(value) is str and "\x00" not in value and len(value) <= 4000:
-        return "'" + value.replace("'", "''") + "'"
-    if column.type != "TEXT" and type(value) is bool and column.type in ("INTEGER", "NUMERIC"):
-        return str(int(value))
-    if type(value) is int and -(2**63) <= value < 2**63 and column.type in ("INTEGER", "REAL", "NUMERIC"):
-        return str(value)
-    if type(value) is float and math.isfinite(value) and column.type in ("REAL", "NUMERIC"):
-        return repr(value)
-    raise ValueError(f"{column.name}: 자료형과 맞지 않는 CHECK 또는 DEFAULT 값입니다.")
-
-
-def lookup(items, label):
-    result = {row.id: row for row in items}
-    names = set()
-    for row in items:
-        identifier(row.name)
-        if row.name.lower() in names:
-            raise ValueError(f"{label}: 중복 이름 {row.name}")
-        names.add(row.name.lower())
-    if len(result) != len(items):
-        raise ValueError(f"{label}: 중복 객체 ID")
-    return result
-
-
 def compile_sql(design):
-    tables = lookup(design.tables, "테이블")
-    if any(table.name.lower().startswith("_chatdbt_") for table in tables.values()):
-        raise ValueError("_chatdbt_ 접두사는 서버용으로 예약되어 있습니다.")
-    columns = {tid: lookup(table.columns, table.name) for tid,table in tables.items()}
-
-    def names(tid, ids):
-        if not ids or len(ids) != len(set(ids)) or any(cid not in columns[tid] for cid in ids):
-            raise ValueError(f"{tables[tid].name}: 제약조건의 컬럼 참조가 잘못되었습니다.")
-        return ", ".join(identifier(columns[tid][cid].name) for cid in ids)
-
-    keys = {tid: {tuple(row) for row in [t.primary_key, *t.unique_keys] if row}
-            | {(c.id,) for c in t.columns if c.unique} for tid,t in tables.items()}
-    index_lines = []
-    index_names = {table.name.lower() for table in design.tables}
-    lines = ["PRAGMA foreign_keys = ON;"]
-    for table in design.tables:
-        if not table.columns or (not table.primary_key and not table.imported):
-            raise ValueError(f"{table.name}: 컬럼과 기본키가 필요합니다.")
-        tid = table.id
-        definitions = []
-        if table.autoincrement:
-            names(tid, table.primary_key)
-            if len(table.primary_key) != 1 or columns[tid][table.primary_key[0]].type != "INTEGER":
-                raise ValueError("AUTOINCREMENT에는 단일 INTEGER 기본키가 필요합니다.")
-        for col in table.columns:
-            part = f"{identifier(col.name)} {col.type}"
-            if col.not_null or (not table.imported and col.id in table.primary_key):
-                part += " NOT NULL"
-            if table.autoincrement and col.id in table.primary_key:
-                part += " PRIMARY KEY AUTOINCREMENT"
-            if col.default is not None:
-                part += " DEFAULT " + literal(col, col.default)
-            elif col.explicit_default_null:
-                part += " DEFAULT NULL"
-            definitions.append(part)
-        if table.primary_key and not table.autoincrement:
-            definitions.append(f"PRIMARY KEY ({names(tid, table.primary_key)})")
-        for index in table.indexes:
-            if index.name.lower() in index_names or index.name.lower().startswith("_chatdbt_"):
-                raise ValueError(f"중복 또는 예약 인덱스 이름: {index.name}")
-            index_names.add(index.name.lower())
-            index_lines.append(f"CREATE {'UNIQUE ' if index.unique else ''}INDEX {identifier(index.name)} "
-                               f"ON {identifier(table.name)} ({names(tid, index.columns)});")
-        if any(not key for key in table.unique_keys):
-            raise ValueError(f"{table.name}: 빈 UNIQUE 제약조건입니다.")
-        for key in sorted(keys[tid] - {tuple(table.primary_key)}):
-            definitions.append(f"UNIQUE ({names(tid, key)})")
-        for check in table.checks:
-            col_name = names(tid, [check.column])
-            values = [literal(columns[tid][check.column], value) for value in check.values]
-            if check.op != "IN" and len(values) != 1:
-                raise ValueError(f"{table.name}: CHECK 비교에는 값 하나만 넣어야 합니다.")
-            right = "(" + ", ".join(values) + ")" if check.op == "IN" else values[0]
-            definitions.append(f"CHECK ({col_name} {check.op} {right})")
-        seen_fk = set()
-        for fk in table.foreign_keys:
-            local = names(tid, fk.columns)
-            signature = (tuple(fk.columns), fk.target_table, tuple(fk.target_columns))
-            if signature in seen_fk:
-                raise ValueError(f"{table.name}: 중복 외래키입니다.")
-            seen_fk.add(signature)
-            target = tables.get(fk.target_table)
-            if not target or len(fk.columns) != len(fk.target_columns) or tuple(fk.target_columns) not in (
-                    keys[target.id] | {tuple(index.columns) for index in target.indexes if index.unique}):
-                raise ValueError(f"{table.name}: 외래키 대상은 존재하는 PK 또는 UNIQUE 키여야 합니다.")
-            remote = names(target.id, fk.target_columns)
-            for left, right in zip(fk.columns, fk.target_columns):
-                col = columns[tid][left]
-                if not table.imported and col.type != columns[target.id][right].type:
-                    raise ValueError(f"{table.name}.{col.name}: 외래키 자료형이 참조 컬럼과 다릅니다.")
-                if "SET NULL" in (fk.on_delete, fk.on_update) and (col.not_null or (not table.imported and left in table.primary_key)):
-                    raise ValueError(f"{table.name}.{col.name}: SET NULL에는 NULL 허용 컬럼이 필요합니다.")
-            definitions.append(f"FOREIGN KEY ({local}) REFERENCES {identifier(target.name)} ({remote}) "
-                               f"ON DELETE {fk.on_delete} ON UPDATE {fk.on_update}")
-        lines.append(f"CREATE TABLE {identifier(table.name)} (\n    " + ",\n    ".join(definitions) + "\n);")
-    return "\n\n".join(lines + index_lines) + "\n"
+    return sqlite_dialect.compile_sql(design)
 
 
 def validate_design(design):
-    sql = compile_sql(design)
-    with closing(sqlite3.connect(":memory:")) as conn:
-        try:
-            conn.executescript(sql)
-            for table in design.tables:
-                conn.execute(f"EXPLAIN INSERT INTO {identifier(table.name)} DEFAULT VALUES").fetchall()
-            if conn.execute("PRAGMA foreign_key_check").fetchone():
-                raise ValueError("SQLite 외래키 검사에 실패했습니다.")
-        except sqlite3.Error as exc:
-            raise ValueError(f"SQLite 검증 실패: {exc}") from exc
-    return sql
+    return sqlite_dialect.validate_design(design)
 
 
 class InitialTable(Shape):
@@ -216,6 +137,8 @@ class InitialTable(Shape):
     unique_keys: list[list[str]] = Field(default_factory=list, max_length=32)
     checks: list[Check] = Field(default_factory=list, max_length=64)
     foreign_keys: list[ForeignSpec] = Field(default_factory=list, max_length=64)
+
+    indexes: list[IndexSpec] = Field(default_factory=list, max_length=64)
 
 
 class InitialDesign(Shape):
@@ -252,6 +175,7 @@ def initial_design(draft, initial):
         table.primary_key = column_ids(table, spec.primary_key)
         table.unique_keys = [column_ids(table, names) for names in spec.unique_keys]
         table.checks = [check.model_copy(update={"column": column_ids(table, [check.column])[0]}) for check in spec.checks]
+        table.indexes = [Index(name=i.name, columns=column_ids(table, i.columns), unique=i.unique) for i in spec.indexes]
         table.foreign_keys = [resolve_fk(candidate, table, fk, str(uuid4())) for fk in spec.foreign_keys]
     validate_design(candidate)
     return candidate, [f"{table.name} 테이블 추가" for table in candidate.tables], []
@@ -266,6 +190,7 @@ OP_FIELDS = {
     "edit_column": dict(target=str, column=ColumnPatch, clear_default=bool | None),
     "drop_column": dict(target=str),
     "set_keys": dict(primary_key=list[str] | None, unique_keys=list[list[str]] | None),
+    "set_indexes": dict(indexes=list[IndexSpec]),
     "set_checks": dict(checks=list[Check]),
     "put_fk": dict(target=str | None, foreign_key=ForeignSpec),
     "drop_fk": dict(target=str),
@@ -293,7 +218,7 @@ def apply_batch(design, batch):
     changes, destructive = [], []
     labels = {"rename_table": "이름·설명 수정", "drop_table": "테이블 삭제",
               "add_column": "컬럼 추가", "edit_column": "컬럼 수정", "drop_column": "컬럼 삭제",
-              "set_keys": "키 설정", "set_checks": "CHECK 설정", "put_fk": "외래키 설정", "drop_fk": "외래키 삭제"}
+              "set_keys": "키 설정", "set_indexes": "인덱스 설정", "set_checks": "CHECK 설정", "put_fk": "외래키 설정", "drop_fk": "외래키 삭제"}
 
     for edit in batch.operations:
         op = edit.op
@@ -323,6 +248,11 @@ def apply_batch(design, batch):
         elif op == "edit_column":
             original = find(table.columns, edit.target, table.name)
             updates = edit.column.model_dump(exclude_none=True)
+            if original.source and ("type" in updates and updates["type"] != original.type or "native" in updates):
+                raise ValueError("가져온 컬럼의 원본 값과 제약을 보존하려면 자료형을 유지해야 합니다.")
+            if edit.clear_default or "default" in updates:
+                if original.source and original.source.default_expression:
+                    updates["source"] = original.source.model_copy(update={"default_expression": None}).model_dump()
             if edit.clear_default:
                 if "default" in updates:
                     raise ValueError("DEFAULT 설정과 삭제를 동시에 요청할 수 없습니다.")
@@ -348,6 +278,8 @@ def apply_batch(design, batch):
                 table.primary_key = column_ids(table, edit.primary_key)
             if edit.unique_keys is not None:
                 table.unique_keys = [column_ids(table, names) for names in edit.unique_keys]
+        elif op == "set_indexes":
+            table.indexes = [Index(name=i.name, columns=column_ids(table, i.columns), unique=i.unique) for i in edit.indexes]
         elif op == "set_checks":
             table.checks = [check.model_copy(update={"column": column_ids(table, [check.column])[0]}) for check in edit.checks]
         elif op == "put_fk":
@@ -363,3 +295,72 @@ def apply_batch(design, batch):
     candidate = Design.model_validate(candidate.model_dump())
     validate_design(candidate)
     return candidate, changes, destructive
+
+def compare_design(saved, candidate, built):
+    """Validate a manual snapshot and classify changes by persistent object ID."""
+    validate_design(candidate)
+    counts = dict(added=0, modified=0, deleted=0)
+    risks = []
+    old_tables = {table.id: table for table in saved.tables}
+    new_tables = {table.id: table for table in candidate.tables}
+    for tid, old in old_tables.items():
+        table = new_tables.get(tid)
+        if table is None:
+            counts["deleted"] += 1
+            risks.append(f"테이블 삭제 — {old.name}")
+            continue
+        if old.imported_checks != table.imported_checks:
+            raise ValueError(f"{table.name}: 가져온 복합 CHECK는 수정할 수 없습니다.")
+        if (old.imported, old.autoincrement, old.source_charset, old.source_collation) != (
+            table.imported, table.autoincrement, table.source_charset, table.source_collation
+        ):
+            raise ValueError(f"{table.name}: 가져온 테이블의 원본 옵션을 변경할 수 없습니다.")
+        if (old.name, old.description) != (table.name, table.description):
+            counts["modified"] += 1
+        columns = {column.id: column for column in table.columns}
+        old_columns = {column.id: column for column in old.columns}
+        for cid, previous in old_columns.items():
+            column = columns.get(cid)
+            name = f"{table.name}.{column.name if column else previous.name}"
+            if column is None:
+                counts["deleted"] += 1
+                risks.append(f"컬럼 삭제 — {name}")
+                continue
+            if previous.source:
+                if column.source != previous.source or column.type != previous.type:
+                    raise ValueError(f"{name}: 가져온 컬럼의 원본 속성과 자료형을 유지해야 합니다.")
+            elif column.source:
+                raise ValueError(f"{name}: 원본 컬럼 속성을 설정할 수 없습니다.")
+            if column != previous:
+                counts["modified"] += 1
+                if column.type != previous.type:
+                    risks.append(f"자료형 변경 — {name} · {previous.type} → {column.type}")
+                if built and ((column.not_null and not previous.not_null) or (column.unique and not previous.unique)):
+                    risks.append(f"컬럼 제약 강화 — {name}")
+        for cid in columns.keys() - old_columns.keys():
+            column = columns[cid]
+            if column.source or column.explicit_default_null:
+                raise ValueError(f"{table.name}.{column.name}: 원본 속성을 설정할 수 없습니다.")
+            counts["added"] += 1
+            if built and (column.not_null and column.default is None or column.unique):
+                risks.append(f"필수값 또는 고유 제약 추가 — {table.name}.{column.name}")
+        for attr, label in (
+            ("primary_key", "기본키"), ("unique_keys", "UNIQUE"), ("checks", "CHECK"),
+            ("indexes", "인덱스"), ("foreign_keys", "외래키"),
+        ):
+            before, after = getattr(old, attr), getattr(table, attr)
+            if before != after:
+                counts["modified"] += 1
+                if attr in ("primary_key", "foreign_keys") or built and (
+                    attr in ("unique_keys", "checks") and any(item not in before for item in after)
+                    or attr == "indexes" and any(item.unique and item not in before for item in after)
+                ):
+                    risks.append(f"{label} 변경 — {table.name}")
+    for tid in new_tables.keys() - old_tables.keys():
+        table = new_tables[tid]
+        if table.imported_checks or table.imported or table.autoincrement or table.source_charset or table.source_collation or any(
+            col.source or col.explicit_default_null for col in table.columns
+        ):
+            raise ValueError(f"{table.name}: 새 테이블에 가져온 원본 속성을 설정할 수 없습니다.")
+        counts["added"] += 1
+    return counts, risks

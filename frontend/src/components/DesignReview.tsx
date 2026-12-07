@@ -14,7 +14,7 @@ export function AnalysisCard({ analysis, disabled, onResolve, onCancel }: {
   const blocked = analysis.state === 'conflict' || analysis.state === 'ambiguity'
   const needsAttention = analysis.coverage?.filter(item => item.status !== 'covered') ?? []
   if (!blocked && !analysis.assumptions.length && !analysis.coverage?.length) return null
-  return <section className="design-analysis" aria-label="요구사항 분석">
+  return <section className="design-analysis" data-state={analysis.state} aria-label="요구사항 분석">
     <strong>{analysis.state === 'conflict' ? `요구사항 충돌 ${analysis.conflicts.length}건` :
       analysis.state === 'ambiguity' ? '업무 규칙 확인' : '요구사항 반영 검사'}</strong>
     {analysis.closed && <p>{analysis.closed === 'resolved' ? '해결됨' : '요청 취소됨'}</p>}
@@ -52,13 +52,29 @@ export function AnalysisCard({ analysis, disabled, onResolve, onCancel }: {
   </section>
 }
 
-const severityLabel = { error: '오류', warning: '주의', suggestion: '개선 제안' }
+const severityLabel = { error: '오류', warning: '주의', suggestion: '개선 제안', note: '참고 사항' }
 type Finding = { id: string; severity: keyof typeof severityLabel; method: 'rule' | 'ai'; title: string;
   references: { table: string; columns: string[] }[]; problem: string; evidence: string; impact: string;
   recommendation: string; fixable: boolean }
 type Report = { version: number; checked_at: number; items: Finding[]; failure: string | null }
 type Snapshot = { version: number; report: Report | null }
 type Preview = { request_id: string; changes: string[]; risks: string[]; migration: string | null; proposed_sql: string; previous_sql: string }
+
+function DiagnosisScan() {
+  return <div className="diagnosis-scan" role="status">
+    <svg viewBox="0 0 120 84" aria-hidden="true" fill="none">
+      <g stroke="var(--line-strong)" strokeWidth="1.5">
+        <rect x="17" y="16" width="75" height="51" rx="5" />
+        <path d="M17 30h75m-75 13h75m-75 12h75M44 30v37" />
+      </g>
+      <g className="diagnosis-lens" stroke="var(--accent-text)" strokeWidth="2.3" strokeLinecap="round">
+        <circle cx="38" cy="31" r="12" fill="var(--surface)" />
+        <path d="m47 40 8 8" />
+      </g>
+    </svg>
+    <div><strong>설계를 진단하고 있습니다</strong><p>테이블 구조와 제약조건을 분석하는 중</p></div>
+  </div>
+}
 
 export function DiagnosisPanel({ projectId, design, built, onTable, onChanged }: {
   projectId: string; design: Design | null; built: boolean; onTable: (id: string) => void; onChanged: () => Promise<void>
@@ -68,6 +84,7 @@ export function DiagnosisPanel({ projectId, design, built, onTable, onChanged }:
   const [filter, setFilter] = useState<'all' | Finding['severity']>('all')
   const [preview, setPreview] = useState<Preview | null>(null)
   const [busy, setBusy] = useState(false)
+  const [scanning, setScanning] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const base = '/projects/' + projectId
@@ -92,44 +109,59 @@ export function DiagnosisPanel({ projectId, design, built, onTable, onChanged }:
     finally { setBusy(false) }
   }
 
-  return <section className="diagnosis-panel" aria-label="데이터베이스 설계 진단">
-    <header><h1>데이터베이스 설계 진단</h1>
+  return <section className="diagnosis-panel" aria-label="설계 진단">
+    <header><h1>설계 진단</h1>
       <div className="db-toolbar">
         <label>진단 대상 <select value={target} disabled={busy || !!preview} onChange={event => {
           setSnapshot(null); setError(''); setTarget(event.target.value as typeof target)
         }}><option value="draft">설계 초안</option><option value="built" disabled={!built}>실제 DB 적용 구조</option></select></label>
         <span className="muted">버전 {version ?? '—'}</span>
         <Button disabled={busy || loading || !!preview || (target === 'draft' && !design?.tables.length)}
-          onClick={() => void run(async () => setSnapshot(await api<Snapshot>(route, 'POST')))}>진단 실행</Button>
+          onClick={() => void run(async () => {
+            setScanning(true)
+            try { setSnapshot(await api<Snapshot>(route, 'POST')); setFilter('all') }
+            finally { setScanning(false) }
+          })}>{error || report?.failure ? '다시 진단' : '진단 실행'}</Button>
       </div>
       {target === 'built' && <p className="muted">실제 DB에 적용된 스키마 버전의 진단입니다.</p>}
       {report && <p className="muted">마지막 진단 {new Date(report.checked_at * 1000).toLocaleString()}{stale && ` · 이전 버전 v${report.version} 결과`}</p>}
     </header>
     {loading && <p role="status">진단 결과를 불러오는 중…</p>}
-    {busy && <p role="status">처리 중…</p>}
+    {scanning ? <DiagnosisScan /> : busy && <p role="status">변경안을 처리하는 중…</p>}
     {error && <p className="notice" role="alert">{error}</p>}
     {report?.failure && <p className="notice" role="alert">{report.failure}</p>}
     {!loading && !report && !error && <p className="muted">저장된 진단이 없습니다. 현재 구조를 검사하려면 진단을 실행하세요.</p>}
     {report && <>
-      <div className="diagnosis-filters" aria-label="진단 필터">
-        <Button variant={filter === 'all' ? 'default' : 'outline'} aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>전체 {report.items.length}</Button>
+      <div className="diagnosis-overview">
+        <b>검토 필요 {report.items.filter(item => item.severity !== 'note').length}건</b>
+        {filter !== 'all' && <Button variant="ghost" onClick={() => setFilter('all')}>전체 결과 보기</Button>}
+      </div>
+      <div className="diagnosis-summary" aria-label="진단 필터">
         {(Object.keys(severityLabel) as Finding['severity'][]).map(level =>
-          <Button key={level} variant={filter === level ? 'default' : 'outline'} aria-pressed={filter === level} onClick={() => setFilter(level)}>
-            {severityLabel[level]} {report.items.filter(item => item.severity === level).length}
+          <Button key={level} variant="ghost" data-level={level} aria-pressed={filter === level}
+            onClick={() => setFilter(filter === level ? 'all' : level)}>
+            <span>{severityLabel[level]}</span><strong>{report.items.filter(item => item.severity === level).length}</strong>
           </Button>)}
       </div>
-      {!report.items.length && !report.failure && <p>이번 검사에서 발견된 문제가 없습니다.</p>}
-      {report.items.filter(item => filter === 'all' || filter === item.severity).map(item => <article key={item.id}>
-        <p className="muted">{severityLabel[item.severity]} · {item.method === 'rule' ? '규칙 기반' : 'AI 분석'}</p>
-        <h2>{item.title}</h2><p>{item.problem}</p>
+      {filter !== 'all' && !report.items.some(item => item.severity === filter) && <p className="muted">표시할 {severityLabel[filter]} 결과가 없습니다.</p>}
+      {!report.items.some(item => item.severity !== 'note') && !report.failure && <p>검토가 필요한 사항이 없습니다.</p>}
+      {report.items.filter(item => filter === 'all' || filter === item.severity).map(item => <article key={item.id} data-severity={item.severity}>
+        <div className="diagnosis-finding-heading"><span>{severityLabel[item.severity]}</span>
+          <h2>{item.title}</h2><small>{item.method === 'rule' ? '규칙 기반' : 'AI 분석'}</small></div>
         <div className="db-toolbar">{item.references.map(ref => {
           const id = target === 'draft' ? design?.tables.find(table => table.name === ref.table)?.id : undefined
           const label = [ref.table, ...ref.columns].join(' · ')
           return id ? <Button variant="outline" key={label} onClick={() => onTable(id)}>{label}</Button> : <span key={label}>{label}</span>
         })}</div>
-        <dl><dt>근거</dt><dd>{item.evidence}</dd><dt>영향</dt><dd>{item.impact}</dd><dt>개선 방안</dt><dd>{item.recommendation}</dd></dl>
-        {item.fixable && target === 'draft' && <Button variant="outline" disabled={stale || busy || !!preview}
-          onClick={() => void run(async () => setPreview(await api<Preview>(base + '/diagnosis/' + item.id + '/preview', 'POST')))}>개선안 확인</Button>}
+        <p className="diagnosis-problem">{item.problem}</p>
+        <p className="diagnosis-recommendation"><b>{item.severity === 'note' ? '참고' : '권장 변경'}</b> {item.recommendation}</p>
+        <div className="diagnosis-finding-footer">
+          <details><summary>상세 근거 및 영향</summary>
+            <dl><dt>근거</dt><dd>{item.evidence}</dd><dt>영향</dt><dd>{item.impact}</dd></dl>
+          </details>
+          {item.severity !== 'note' && item.fixable && target === 'draft' && <Button variant="outline" disabled={stale || busy || !!preview}
+            onClick={() => void run(async () => setPreview(await api<Preview>(base + '/diagnosis/' + item.id + '/preview', 'POST')))}>개선안 확인</Button>}
+        </div>
       </article>)}
     </>}
     {preview && <section className="diagnosis-preview" aria-label="설계 변경 미리보기">

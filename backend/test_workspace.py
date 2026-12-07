@@ -340,3 +340,83 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.call(edits, "POST", deletion)[1]["status"], "confirmation")
         self.assertEqual(self.call(edits + "/" + deletion["request_id"], "POST", dict(approve=True))[1]["status"], "applied")
         self.assertEqual(self.call(path + "/design")[1]["tables"], [])
+
+    def test_erd_snapshot_checks_final_diff_version_and_database_isolation(self):
+        path = self.new_project("ERD 임시 편집")
+        edits = path + "/design/edits"
+        ops = table_ops("students") + [
+            dict(op="add_column", table="students", column=dict(name="grade", type="INTEGER")),
+            dict(op="add_column", table="students", column=dict(name="birthdate", type="TEXT")),
+        ]
+        self.assertEqual(self.call(edits, "POST", dict(request_id=str(uuid4()), version=0, operations=ops))[0], 200)
+        original = self.call(path + "/design")[1]
+
+        def draft(tables, version=original["version"]):
+            return self.call(edits, "POST", dict(request_id=str(uuid4()), version=version, draft=dict(tables=tables)))
+
+        no_change = draft(original["tables"])[1]
+        self.assertEqual(no_change["counts"], dict(added=0, modified=0, deleted=0))
+        self.assertEqual(self.call(path + "/design")[1], original)
+        table = original["tables"][0]
+        self.assertEqual(draft([{**table, "columns": []}])[0], 400)
+        renamed = draft([{**table, "name": "enrolled"}])[1]
+        self.assertEqual(renamed["status"], "applied")
+        self.assertEqual(renamed["design"]["tables"][0]["id"], table["id"])
+        self.assertEqual(renamed["design"]["tables"][0]["columns"], table["columns"])
+        self.assertEqual(draft([table])[0], 409)
+        self.assertEqual(self.call(path + "/database")[1]["status"], "unbuilt")
+        self.assertEqual(self.call(path + "/database/build", "POST", {})[0], 200)
+        snapshot = renamed["design"]
+        table = snapshot["tables"][0]
+        columns = [table["columns"][0], {**table["columns"][1], "type": "TEXT"}]
+        altered = dict(table, description="변경", columns=columns)
+        _, outcome = draft([altered], snapshot["version"])
+        self.assertEqual(outcome["status"], "confirmation")
+        self.assertCountEqual(outcome["risks"], [
+            "자료형 변경 — enrolled.grade · INTEGER → TEXT", "컬럼 삭제 — enrolled.birthdate",
+        ])
+        self.assertEqual(self.call(path + "/design")[1], snapshot)
+        decision = edits + "/" + outcome["request_id"]
+        applied = self.call(decision, "POST", dict(approve=True))[1]
+        self.assertEqual(applied["design"]["tables"], [altered])
+        self.assertEqual(self.call(decision, "POST", dict(approve=True))[1], applied)
+        self.assertEqual(self.call(path + "/database")[1]["status"], "outdated")
+        self.assertEqual(self.call(path + "/database/query", "POST", dict(sql="SELECT birthdate FROM enrolled"))[0], 200)
+
+    def test_erd_snapshot_preserves_large_integer_default_and_check(self):
+        path = self.new_project("정확한 설계 값")
+        edits = path + "/design/edits"
+        value = 9223372036854775807
+        ops = table_ops("exact_values") + [
+            dict(op="add_column", table="exact_values", column=dict(name="amount", type="INTEGER", default=value)),
+            dict(op="set_checks", table="exact_values", checks=[dict(column="amount", op="<=", values=[value])]),
+        ]
+        self.assertEqual(self.call(edits, "POST", dict(request_id=str(uuid4()), version=0, operations=ops))[0], 200)
+        exact = self.call(path + "/design?exact=true")[1]
+        table = exact["tables"][0]
+        encoded = dict(integer64=str(value))
+        self.assertEqual(table["columns"][1]["default"], encoded)
+        self.assertEqual(table["checks"][0]["values"], [encoded])
+        table["name"] = "exact_renamed"
+        status, saved = self.call(edits, "POST", dict(request_id=str(uuid4()), version=1, draft=dict(tables=[table])))
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["status"], "applied")
+        normal = self.call(path + "/design")[1]["tables"][0]
+        self.assertEqual(normal["columns"][1]["default"], value)
+        self.assertEqual(normal["checks"][0]["values"], [value])
+
+    def test_dummy_request_rejects_limits_and_unavailable_targets_before_ai(self):
+        path = self.new_project("더미 대상 검증")
+
+        def send(table, count):
+            return self.call(path + "/chat", "POST", dict(request_id=str(uuid4()),
+                message=f"더미 데이터 생성 · 테이블: {table} · {count}행"))
+
+        self.assertEqual(send("sample", 101)[0], 422)
+        self.assertEqual(send("sample", 5)[0], 409)
+        self.assertEqual(self.call(path + "/design/edits", "POST", dict(request_id=str(uuid4()),
+            version=0, operations=table_ops("sample")))[0], 200)
+        self.assertEqual(self.call(path + "/database/build", "POST", {})[0], 200)
+        self.assertEqual(send("unknown", 5)[0], 422)
+        self.assertEqual(self.call(path + "/chat")[1], [])
+        self.assertEqual(self.calls, [])

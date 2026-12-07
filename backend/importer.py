@@ -9,8 +9,11 @@ from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
-from backend.design import (Check, Column, Design, ForeignKey, Index, Table,
+from backend.design import (Check, Column, Design, ForeignKey, Index, SourceColumn, Table,
                             column_ids, find, identifier, validate_design)
+
+from backend.import_checks import OPS, render_check
+from backend.import_types import INTEGER_BITS, convert_value, is_exact_text
 
 MAX_BYTES = 8 * 1024 * 1024
 MAX_ROWS = 50_000
@@ -32,7 +35,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def tokens(sql, mysql, deadline):
+def tokens(sql, mysql, deadline, *, view_notice=None):
     offset = 0
     while offset < len(sql):
         require(time.monotonic() < deadline, "SQL 분석 시간 제한을 초과했습니다.")
@@ -44,24 +47,79 @@ def tokens(sql, mysql, deadline):
             directive = re.sub(r"^/\*(?:M)?!\d*\s*", "", item)[:-2].strip()
             if mysql and re.fullmatch(r"\\-\s+enable the sandbox mode", directive, re.I):
                 continue
+            if mysql and view_notice and re.match(
+                r"(?is)^(?:(?:CREATE\s+(?:OR\s+REPLACE\s+)?)?(?:DROP\s+)?VIEW\b|"
+                r"CREATE\s+ALGORITHM\s*=\s*(?:UNDEFINED|MERGE|TEMPTABLE)\s*$|"
+                r"(?:DEFINER\s*=.+\s+)?SQL\s+SECURITY\s+(?:DEFINER|INVOKER)\s*$)", directive
+            ):
+                view_notice(directive)
+                continue
+            if mysql and re.fullmatch(
+                r"IF\s+NOT\s+EXISTS|DEFAULT\s+CHARACTER\s+SET\s+[A-Za-z0-9_]+"
+                r"(?:\s+COLLATE\s+[A-Za-z0-9_]+)?", directive, re.I
+            ):
+                yield from tokens(directive, mysql, deadline)
+                continue
             require(mysql and (session(directive) or re.fullmatch(
                 r"ALTER\s+TABLE\s+(?:\x60[A-Za-z_0-9]+\x60|[A-Za-z_0-9]+)\s+(?:DISABLE|ENABLE)\s+KEYS",
-                directive, re.I)), "지원하지 않는 버전별 실행 주석입니다.")
+                directive, re.I)),
+                    f"{sql.count(chr(10), 0, match.start()) + 1}행: 지원하지 않는 버전별 실행 주석입니다.")
         elif not item.isspace() and not item.startswith(("--", "/*")):
             yield item
 
 
+SESSION_KEYS = {
+    "CHARACTER_SET_CLIENT", "CHARACTER_SET_RESULTS", "COLLATION_CONNECTION", "TIME_ZONE",
+    "UNIQUE_CHECKS", "FOREIGN_KEY_CHECKS", "SQL_MODE", "SQL_NOTES", "NOTE_VERBOSITY",
+    "AUTOCOMMIT", "SQL_QUOTE_SHOW_CREATE",
+}
+SESSION_MODES = {
+    "NO_AUTO_VALUE_ON_ZERO", "STRICT_TRANS_TABLES", "STRICT_ALL_TABLES", "NO_ZERO_DATE",
+    "NO_ZERO_IN_DATE", "ERROR_FOR_DIVISION_BY_ZERO", "NO_ENGINE_SUBSTITUTION", "ONLY_FULL_GROUP_BY",
+}
+SESSION_ALIAS = r"@(?:OLD|SAVED)_[A-Z_]+"
+SESSION_REF = r"@@(?:SESSION\.)?([A-Z_]+)"
+
+
 def session(sql):
-    if re.search(r"NO_BACKSLASH_ESCAPES|ANSI_QUOTES", sql, re.I):
+    if len(sql) > 4096:
         return False
-    return bool(re.fullmatch(
-        r"SET\s+(?:NAMES\s+(?:utf8mb4|utf8|utf8mb3)|"
-        r"(?:@OLD_[A-Z_]+|@SAVED_CS_CLIENT|@@?(?:SESSION\.)?[A-Z_]+|"
-        r"CHARACTER_SET_CLIENT|CHARACTER_SET_RESULTS|COLLATION_CONNECTION|TIME_ZONE|"
-        r"UNIQUE_CHECKS|FOREIGN_KEY_CHECKS|SQL_MODE|SQL_NOTES|NOTE_VERBOSITY|AUTOCOMMIT|SQL_QUOTE_SHOW_CREATE)"
-        r"\s*=\s*(?:@@?(?:SESSION\.)?[A-Z_]+|-?\d+|'[A-Z0-9_,:+-]*'|utf8mb4|utf8|utf8mb3)"
-        r"(?:\s*,\s*(?:@OLD_[A-Z_]+|(?:@@)?[A-Z_]+)\s*=\s*(?:@@?[A-Z_]+|-?\d+|'[A-Z0-9_,:+-]*'))*)",
-        sql.strip(), re.I))
+    sql = sql.strip().upper()
+    if re.fullmatch(r"SET\s+NAMES\s+UTF8(?:MB[34])?", sql):
+        return True
+    if not sql.startswith("SET "):
+        return False
+    assignments = re.split(r",(?=(?:[^']*'[^']*')*[^']*$)", sql[4:])
+    for assignment in assignments:
+        match = re.fullmatch(r"\s*([@.A-Z_]+)\s*=\s*([@.A-Z_0-9]+|'[A-Z0-9_,:+-]*')\s*", assignment)
+        if not match:
+            return False
+        key, value = match.groups()
+        ref = re.fullmatch(SESSION_REF, value)
+        if re.fullmatch(SESSION_ALIAS, key):
+            if not ref or ref[1] not in SESSION_KEYS:
+                return False
+            continue
+        key = re.sub(r"^@@(?:SESSION\.)?", "", key)
+        if key not in SESSION_KEYS:
+            return False
+        if re.fullmatch(SESSION_ALIAS, value):
+            continue
+        if key in ("CHARACTER_SET_CLIENT", "CHARACTER_SET_RESULTS"):
+            if not re.fullmatch(r"UTF8(?:MB[34])?", value):
+                return False
+        elif key == "COLLATION_CONNECTION":
+            if not re.fullmatch(r"UTF8(?:MB[34])?_[A-Z0-9_]+", value):
+                return False
+        elif key == "TIME_ZONE":
+            if value != "'+00:00'":
+                return False
+        elif key == "SQL_MODE":
+            if not value.startswith("'") or (set(value[1:-1].split(",")) - {""}) - SESSION_MODES:
+                return False
+        elif not re.fullmatch(r"0|1|2", value):
+            return False
+    return True
 
 
 class Statement:
@@ -91,10 +149,10 @@ class Statement:
         word = self.take()
         if word[0] in (chr(96), '"', '['):
             word = word[1:-1]
-        require(bool(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,62}", word)), "지원하지 않는 식별자 형식입니다.")
+        require(bool(re.fullmatch(r"[A-Za-z_가-힣][A-Za-z_0-9가-힣]{0,62}", word)), "지원하지 않는 식별자 형식입니다.")
         return word
 
-    def scalar(self):
+    def scalar(self, *, exact=False):
         word = self.take()
         if word.upper() == "NULL":
             return None
@@ -114,6 +172,8 @@ class Statement:
                 return "'" if match[0] == "''" else escapes[match[0][1]]
             pattern = r"''|\\[\s\S]" if self.mysql else r"''"
             return re.sub(pattern, unescape, word[1:-1])
+        if exact and len(word) <= 140 and re.fullmatch(r"-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?", word, re.I):
+            return word
         if re.fullmatch(r"-?\d+", word) and len(word) <= 20:
             value = int(word)
             require(-(2**63) <= value < 2**63, "SQLite 정수 범위를 벗어났습니다.")
@@ -168,6 +228,9 @@ class ImportPlan:
         self.explicit_indexes = []
         self.cells = 0
         self.source_schema = {}
+        self.namespace = None
+        self.namespace_charset = None
+        self.namespace_collation = None
 
     def finding(self, level, location, original, target, reason, impact):
         self.report["findings"].append(dict(level=level, location=location, original=original,
@@ -175,6 +238,13 @@ class ImportPlan:
 
     def conversion(self, location, original, target, impact):
         self.finding("변환", location, original, target, "SQLite에서 지원하는 표현으로 변환", impact)
+
+    def omitted_view(self, definition):
+        match = re.match(r"(?is)^(?:CREATE\s+(?:OR\s+REPLACE\s+)?)?VIEW\s+`?([a-z_][a-z0-9_]*)", definition)
+        name = match[1] if match else "덤프 VIEW 구문"
+        require(name.lower() not in self.rows, f"{name}: 테이블과 VIEW가 이름을 공유해 안전하게 분리할 수 없습니다.")
+        self.finding("미지원", name, "VIEW", "실행하지 않음", "SQLite에서 실행하지 않았습니다.",
+                     "뷰의 구조 및 조회 결과는 가져오지 않습니다.")
 
     def key(self, s, table, kind):
         names = column_ids(table, s.group(s.name))
@@ -201,50 +271,175 @@ class ImportPlan:
         self.refs[table.id].append((local, target, remote, actions))
 
     def check(self, s, table):
+        start = s.pos
+        try:
+            self.simple_check(s, table)
+        except ValueError:
+            if not self.mysql:
+                raise
+            s.pos = start
+            try:
+                s.expect("(")
+                expression = self.check_expression(s, table)
+                s.expect(")")
+                render_check(expression, {col.id: col for col in table.columns}, identifier)
+            except (ValueError, RecursionError) as exc:
+                raise ValueError(f"{table.name}: 복합 CHECK를 안전하게 변환할 수 없습니다. {exc}") from exc
+            table.imported_checks.append(expression)
+            self.conversion(table.name, "복합 CHECK", "SQLite CHECK",
+                            "비교 규칙은 SQLite 저장형과 COLLATE에 따릅니다.")
+
+    def check_expression(self, s, table, depth=0):
+        require(depth < 24, "CHECK 괄호 깊이 제한을 초과했습니다.")
+
+        def operand():
+            if s.accept("CAST", "("):
+                col = column_ids(table, [s.name()])[0]
+                s.expect("AS", "DATE", ")")
+                return ["date", ["column", col]]
+            if s.accept("JSON_VALID", "("):
+                col = column_ids(table, [s.name()])[0]
+                s.expect(")")
+                return ["json_valid", ["column", col]]
+            word = s.peek()
+            if word == "NULL" or word == "TRUE" or word == "FALSE" or re.match(r"['0-9.-]", word):
+                return ["literal", s.scalar(exact=exact)]
+            return ["column", column_ids(table, [s.name()])[0]]
+
+        def predicate():
+            nonlocal exact
+            if s.accept("("):
+                value = self.check_expression(s, table, depth+1)
+                s.expect(")")
+                return value
+            exact = False
+            left = operand()
+            exact = left[0] == "column" and is_exact_text(find(table.columns, left[1], table.name))
+            if s.accept("BETWEEN"):
+                low = operand()
+                s.expect("AND")
+                return ["BETWEEN", left, low, operand()]
+            if s.peek() in ("IN", "NOT"):
+                negated = s.accept("NOT")
+                s.expect("IN")
+                return ["NOT IN" if negated else "IN", left, *s.group(operand)]
+            if s.accept("IS"):
+                op = "IS NOT" if s.accept("NOT") else "IS"
+                s.expect("NULL")
+                return [op, left, ["literal", None]]
+            if s.peek() in OPS | {"REGEXP"}:
+                return [s.take().upper(), left, operand()]
+            require(left[0] == "json_valid", "CHECK 비교 연산자가 필요합니다.")
+            return left
+
+        def conjunction():
+            node = predicate()
+            while s.accept("AND"):
+                node = ["AND", node, predicate()]
+            return node
+
+        exact = False
+        node = conjunction()
+        while s.accept("OR"):
+            node = ["OR", node, conjunction()]
+        return node
+
+    def simple_check(self, s, table):
         s.expect("(")
+        if self.mysql and s.accept("JSON_VALID", "("):
+            col = find(table.columns, s.name(), table.name)
+            s.expect(")", ")")
+            require(col.type == "TEXT", "JSON_VALID 검사에는 텍스트 컬럼이 필요합니다.")
+            if col.source.type != "JSON":
+                self.conversion(table.name + "." + col.name, col.source.type + " CHECK JSON_VALID",
+                                "TEXT + JSON 유효성 검사", "JSON 문자열과 유효성 제약을 보존합니다.")
+                col.source.type = "JSON"
+            return
         name = s.name()
         col = find(table.columns, name, table.name)
         op = s.take().upper()
-        values = s.group(s.scalar) if op == "IN" else [s.scalar()]
+        def value():
+            return convert_value(col, s.scalar(exact=self.mysql and is_exact_text(col)))
+
+        values = s.group(value) if op == "IN" else [value()]
         s.expect(")")
         table.checks.append(Check(column=col.id, op="!=" if op == "<>" else op, values=values))
 
     def column(self, s, table, name):
         type_name = s.take().upper()
         label = table.name + "." + name
-        if self.mysql and type_name in ("VARCHAR", "CHAR"):
-            s.expect("(")
-            length = s.scalar()
-            s.expect(")")
-            require(type(length) is int and length > 0, "문자열 길이가 올바르지 않습니다.")
-            self.conversion(label, f"{type_name}({length})", "TEXT", "길이와 CHAR 공백 처리 규칙은 SQLite에서 강제되지 않습니다.")
-            target = "TEXT"
-        elif self.mysql and type_name == "ENUM":
-            options = s.group(s.scalar)
-            require(all(type(value) is str for value in options), "ENUM에는 문자열만 허용됩니다.")
-            target = "TEXT"
-            self.conversion(label, "ENUM", "TEXT + CHECK", "허용 문자열은 유지됩니다. ENUM 순번 정렬 및 숫자 입력은 지원하지 않습니다.")
-        elif self.mysql and type_name in ("DATE", "DATETIME", "TIME"):
-            target = "TEXT"
-            self.conversion(label, type_name, "TEXT", "값은 그대로 저장하며 날짜 유효성은 강제되지 않습니다.")
-        elif self.mysql and type_name in ("INT", "BIGINT", "SMALLINT", "TINYINT", "MEDIUMINT"):
-            target = "INTEGER"
-            if s.accept("("):
-                require(type(s.scalar()) is int, "정수 표시 폭이 올바르지 않습니다.")
-                s.expect(")")
-            self.conversion(label, type_name, target, "값은 보존하며 MySQL 정수 유형별 범위는 강제되지 않습니다.")
-        elif type_name in ("INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC"):
-            require(not self.mysql or type_name not in ("REAL", "NUMERIC"), "정밀도 손실 가능성이 있는 자료형입니다.")
+        source = SourceColumn(type=type_name) if self.mysql else None
+        if not self.mysql:
+            require(type_name in ("INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC"),
+                    f"{label}: 지원하지 않는 SQLite 자료형 {type_name}입니다.")
             target = type_name
-        elif self.mysql and type_name in ("DOUBLE", "FLOAT"):
+        elif type_name in ("VARCHAR", "CHAR"):
+            lengths = s.group(s.scalar)
+            require(len(lengths) == 1 and type(lengths[0]) is int and 1 <= lengths[0] <= 65535,
+                    f"{label}: 문자열 길이가 올바르지 않습니다.")
+            source.length = lengths[0]
+            target = "TEXT"
+            self.conversion(label, f"{type_name}({source.length})", "TEXT + CHECK",
+                            "문자 길이를 검사합니다. CHAR 패딩 및 비교 규칙은 SQLite와 다릅니다.")
+        elif type_name in ("ENUM", "SET"):
+            source.choices = s.group(s.scalar)
+            require(len(source.choices) <= (64 if type_name == "SET" else 80) and
+                    all(type(value) is str and "\x00" not in value and len(value) <= 400 for value in source.choices)
+                    and len(set(source.choices)) == len(source.choices),
+                    f"{label}: 지원하지 않는 {type_name} 목록입니다.")
+            require(type_name != "SET" or all(value and "," not in value for value in source.choices),
+                    f"{label}: 빈 항목이나 쉼표를 포함한 SET은 안전하게 복원할 수 없습니다.")
+            target = "TEXT"
+            self.conversion(label, type_name, "TEXT + CHECK", "정의된 값을 검사합니다. 숫자 입력과 선언 순서 정렬은 지원하지 않습니다.")
+        elif type_name in ("DECIMAL", "DEC", "FIXED", "NUMERIC"):
+            numbers = s.group(s.scalar) if s.peek() == "(" else [10, 0]
+            require(1 <= len(numbers) <= 2 and all(type(n) is int for n in numbers),
+                    f"{label}: DECIMAL 정밀도가 올바르지 않습니다.")
+            precision, scale = numbers if len(numbers) == 2 else (numbers[0], 0)
+            require(1 <= precision <= 65 and 0 <= scale <= min(precision, 38), f"{label}: DECIMAL 범위를 벗어났습니다.")
+            source.type, source.precision, source.scale = "DECIMAL", precision, scale
+            target = "TEXT"
+            self.conversion(label, f"DECIMAL({precision},{scale})", "정확한 고정소수점 TEXT + CHECK",
+                            "모든 자릿수를 보존합니다. SQLite 숫자 집계·CAST·일반 정렬은 원본 의미와 다를 수 있습니다.")
+        elif type_name in ("DATE", "DATETIME", "TIMESTAMP", "TIME"):
+            target = "TEXT"
+            if s.peek() == "(":
+                precision = s.group(s.scalar)
+                require(len(precision) == 1 and type(precision[0]) is int and 0 <= precision[0] <= 6,
+                        f"{label}: 소수초 정밀도가 올바르지 않습니다.")
+                source.precision = precision[0]
+            self.conversion(label, type_name, "TEXT", "덤프의 값을 유지합니다. 날짜 검증과 세션 시간대 변환은 적용하지 않습니다.")
+        elif type_name in INTEGER_BITS or type_name == "BOOL":
+            if type_name == "BOOL":
+                source.type = "BOOLEAN"
+            target = "INTEGER"
+            if s.peek() == "(":
+                widths = s.group(s.scalar)
+                require(len(widths) == 1 and type(widths[0]) is int, f"{label}: 정수 표시 폭이 올바르지 않습니다.")
+        elif type_name in ("DOUBLE", "FLOAT", "REAL"):
             target = "REAL"
-            self.conversion(label, type_name, target, "IEEE 754 실수로 저장합니다. FLOAT 고유 정밀도는 강제되지 않습니다.")
+            s.accept("PRECISION")
+            self.conversion(label, type_name, target, "덤프의 근삿값을 IEEE 754 실수로 저장합니다. 원본 FLOAT 정밀도와 다를 수 있습니다.")
+        elif type_name in ("TEXT", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT", "JSON"):
+            target = "TEXT"
+        elif type_name in ("BINARY", "VARBINARY"):
+            lengths = s.group(s.scalar)
+            require(len(lengths) == 1 and type(lengths[0]) is int and 1 <= lengths[0] <= 65535,
+                    f"{label}: 바이너리 길이가 올바르지 않습니다.")
+            source.length = lengths[0]
+            target = "BLOB"
+        elif type_name in ("BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB"):
+            target = "BLOB"
         else:
-            raise ValueError(f"{label}: 정확히 표현할 수 없는 자료형 {type_name}입니다.")
-        col = Column(id=str(uuid4()), name=name, type=target)
+            raise ValueError(f"{label}: 안전하게 표현할 수 없는 자료형 {type_name}입니다.")
+        if source and s.accept("UNSIGNED"):
+            require(source.type in INTEGER_BITS or source.type == "DECIMAL", f"{label}: 지원하지 않는 UNSIGNED 자료형입니다.")
+            source.unsigned = True
+            if source.type == "BIGINT":
+                target = "TEXT"
+            self.conversion(label, "UNSIGNED", target + " + CHECK", "부호와 범위를 보존합니다. 넓은 정수는 문자열로 조회됩니다.")
+        col = Column(id=str(uuid4()), name=name, type=target, source=source)
         table.columns.append(col)
-        if type_name == "ENUM":
-            table.checks.append(Check(column=col.id, op="IN", values=options))
         seen = set()
         while s.peek() not in (",", ")", ""):
             feature = s.take().upper()
@@ -267,10 +462,58 @@ class ImportPlan:
                 col.unique = True
             elif feature == "DEFAULT":
                 grouped = s.accept("(")
-                col.default = s.scalar()
-                col.explicit_default_null = col.default is None
+                aliases = {"NOW": "CURRENT_TIMESTAMP", "LOCALTIME": "CURRENT_TIMESTAMP",
+                           "LOCALTIMESTAMP": "CURRENT_TIMESTAMP", "CURDATE": "CURRENT_DATE", "CURTIME": "CURRENT_TIME"}
+                if source and s.peek() in ("CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME", *aliases):
+                    dynamic = s.take().upper()
+                    if s.accept("("):
+                        if not s.accept(")"):
+                            precision = s.scalar()
+                            require(type(precision) is int and 0 <= precision <= 6 and
+                                    (precision == 0 or source.type != "DATE"), f"{label}: 동적 기본값 정밀도가 올바르지 않습니다.")
+                            source.default_expression_precision = precision
+                            s.expect(")")
+                    dynamic = aliases.get(dynamic, dynamic)
+                    allowed = {"DATE": "CURRENT_DATE", "TIME": "CURRENT_TIME",
+                               "DATETIME": "CURRENT_TIMESTAMP", "TIMESTAMP": "CURRENT_TIMESTAMP"}
+                    require(allowed.get(source.type) == dynamic,
+                            f"{label}: 자료형에 일치하는 날짜·시간 기본값만 보존할 수 있습니다.")
+                    col.source.default_expression = dynamic
+                    self.conversion(label, dynamic, dynamic, "새 행은 SQLite UTC 기준으로 생성됩니다. "
+                                    "소수초 시계는 밀리초까지이며 초과 자리는 0으로 채웁니다. 기존 저장값은 유지됩니다.")
+                else:
+                    col.default = convert_value(col, s.scalar(exact=self.mysql and is_exact_text(col)))
+                    col.explicit_default_null = col.default is None
+                    require(not isinstance(col.default, bytes), f"{label}: 바이너리 기본값은 지원하지 않습니다.")
                 if grouped:
                     s.expect(")")
+            elif source and feature == "GENERATED":
+                s.expect("ALWAYS", "AS", "(", "CASE", "WHEN")
+                condition = s.name()
+                s.expect("IS", "NULL", "THEN")
+                result = s.name()
+                if s.accept("ELSE"):
+                    s.expect("NULL")
+                s.expect("END", ")", "STORED")
+                source.generated_if_null = [condition, result]
+                self.conversion(label, "GENERATED CASE ... IS NULL", "SQLite STORED",
+                                "계산 규칙을 유지하며 값은 직접 수정할 수 없습니다.")
+            elif source and feature == "ON":
+                s.expect("UPDATE", "CURRENT_TIMESTAMP")
+                if s.accept("("):
+                    if not s.accept(")"):
+                        precision = s.scalar()
+                        require(type(precision) is int and 0 <= precision <= 6, f"{label}: ON UPDATE 정밀도가 올바르지 않습니다.")
+                        source.on_update_precision = precision
+                        s.expect(")")
+                require(source.type in ("DATETIME", "TIMESTAMP"), f"{label}: 시간 컬럼만 ON UPDATE를 지원합니다.")
+                source.on_update_current_timestamp = True
+                self.conversion(label, "ON UPDATE CURRENT_TIMESTAMP", "원본 설정 보존",
+                                "SQLite 행 수정 시 이 값은 자동 갱신되지 않습니다. 외부 DBMS용 DDL에는 다시 출력합니다.")
+            elif source and feature in ("CHARACTER", "COLLATE"):
+                if feature == "CHARACTER":
+                    s.expect("SET")
+                self.collation(label, source, "CHARSET" if feature == "CHARACTER" else "COLLATE", s.name())
             elif feature == "CHECK":
                 self.check(s, table)
             elif feature == "REFERENCES":
@@ -278,6 +521,11 @@ class ImportPlan:
                 self.fk(s, table, [col.name])
             elif self.mysql and feature == "AUTO_INCREMENT":
                 require(not table.autoincrement, "AUTO_INCREMENT 중복입니다.")
+                require(col.source.type in INTEGER_BITS, f"{label}: AUTO_INCREMENT에는 정수 컬럼이 필요합니다.")
+                if col.type == "TEXT":
+                    col.type = "INTEGER"
+                    self.conversion(label, "BIGINT UNSIGNED AUTO_INCREMENT", "SQLite INTEGER AUTOINCREMENT",
+                                    "기존 값과 다음 번호는 보존합니다. 향후 생성 범위는 SQLite 64비트 부호 있는 정수로 제한됩니다.")
                 table.autoincrement = True
                 self.sequence.setdefault(table.name.lower(), (col.id, 0))
             elif self.mysql and feature == "COMMENT":
@@ -317,9 +565,15 @@ class ImportPlan:
                 depth += 1
             elif word == ")":
                 depth -= 1
+        for col in table.columns:
+            if col.source and col.source.generated_if_null:
+                col.source.generated_if_null = [find(table.columns, ref, table.name).id
+                                                for ref in col.source.generated_if_null]
         for item in constraints:
             if item.accept("CONSTRAINT"):
-                item.name()
+                label = item.take()
+                require(bool(re.fullmatch(r"`(?:``|[^`]){1,128}`|[A-Za-z_][A-Za-z_0-9]{0,63}", label)),
+                        f"{table.name}: 지원하지 않는 제약조건 이름입니다.")
             if item.accept("PRIMARY", "KEY"):
                 self.key(item, table, "PRIMARY")
             elif item.accept("UNIQUE"):
@@ -346,8 +600,12 @@ class ImportPlan:
             s.accept("=")
             if option == "AUTO_INCREMENT":
                 value = s.scalar()
-                require(type(value) is int and value >= 1 and name.lower() in self.sequence, "AUTO_INCREMENT 옵션이 올바르지 않습니다.")
+                require(type(value) is int and 1 <= value < 2**63 and name.lower() in self.sequence, "AUTO_INCREMENT 옵션이 올바르지 않습니다.")
                 self.sequence[name.lower()] = (self.sequence[name.lower()][0], value - 1)
+            elif option in ("ROW_FORMAT", "KEY_BLOCK_SIZE", "STATS_PERSISTENT", "STATS_AUTO_RECALC"):
+                value = s.take()
+                self.conversion(name, f"{option}={value}", "SQLite 기본 저장 방식",
+                                "원본 저장소의 물리 옵션은 SQLite에서 적용하지 않습니다.")
             elif option == "COMMENT":
                 table.description = s.scalar()
                 require(type(table.description) is str, "COMMENT에는 문자열이 필요합니다.")
@@ -357,38 +615,110 @@ class ImportPlan:
                 self.conversion(name, engine, "SQLite", "스토리지 엔진은 변경되며 선언된 외래키를 검사합니다.")
             elif option in ("CHARSET", "COLLATE"):
                 value = s.name()
-                require(value.lower() in ("utf8", "utf8mb3", "utf8mb4", "binary", "utf8_bin", "utf8mb4_bin"),
-                        "원본 문자셋 또는 정렬·대소문자 비교 규칙을 정확히 보존할 수 없습니다.")
-                self.conversion(name, f"{option}={value}", "SQLite BINARY / UTF-8 업로드",
-                                "문자열은 유지됩니다. 원본 비교의 후행 공백 및 정렬 규칙은 다를 수 있습니다.")
+                self.collation(name, table, option, value)
             else:
                 raise ValueError(f"{name}: 지원하지 않는 테이블 옵션 {option}입니다.")
         require(s.done(), f"{name}: 생성 컬럼·STRICT·WITHOUT ROWID 등 미지원 테이블 정의입니다.")
+        if self.namespace_charset and not table.source_charset:
+            self.collation(name, table, "CHARSET", self.namespace_charset)
+        if self.namespace_collation and not table.source_collation and table.source_charset == self.namespace_charset:
+            self.collation(name, table, "COLLATE", self.namespace_collation)
+
+    def collation(self, location, obj, option, value):
+        value = value.lower()
+        charsets = ("utf8", "utf8mb3", "utf8mb4", "latin1", "ascii", "binary")
+        require(value in charsets if option == "CHARSET" else
+                any(value.startswith(charset + "_") for charset in charsets) or value == "binary",
+                f"{location}: 지원하지 않는 문자셋 또는 COLLATE {value}입니다.")
+        field = "charset" if option == "CHARSET" else "collation"
+        if isinstance(obj, Table):
+            field = "source_" + field
+        setattr(obj, field, value)
+        self.conversion(location, f"{option}={value}", "SQLite BINARY / UTF-8 업로드",
+                        "원본 식별자는 보존합니다. 대소문자·악센트·후행 공백 비교, UNIQUE/FK 동작과 정렬은 달라질 수 있습니다.")
 
     def insert(self, s):
         s.expect("INTO")
         table = find(self.design.tables, s.name(), "INSERT 대상")
         target = [col.name.lower() for col in table.columns]
-        columns = [name.lower() for name in s.group(s.name)] if s.peek() == "(" else target
-        require(len(columns) == len(target) and set(columns) == set(target),
-                "INSERT는 모든 컬럼의 값을 제공해야 합니다.")
-        order = [columns.index(name) for name in target]
+        generated = {col.name.lower(): col for col in table.columns if col.source and col.source.generated_if_null}
+        explicit = s.peek() == "("
+        columns = [name.lower() for name in s.group(s.name)] if explicit else target
+        if generated and not explicit and s.peek() == "VALUES":
+            # MariaDB dump versions may include computed values or omit generated columns.
+            end = s.values.index(")", s.pos + 2) if ")" in s.values[s.pos + 2:] else s.pos + 2
+            width = 1 + s.values[s.pos + 2:end].count(",")
+            if width == len(target) - len(generated):
+                columns = [name for name in target if name not in generated]
+        require(len(set(columns)) == len(columns) and set(columns) <= set(target),
+                "INSERT 컬럼이 중복되었거나 원본 테이블에 없습니다.")
+        by_name = {col.name.lower(): col for col in table.columns}
+        missing = [col for col in table.columns if col.name.lower() not in columns]
+        require(not missing or self.mysql and all(
+            col.name.lower() in generated or not (col.source and col.source.default_expression) and
+            not (table.autoincrement and col.id in table.primary_key) and
+            (col.default is not None or not col.not_null and col.id not in table.primary_key)
+            for col in missing
+        ), f"{table.name}: 생략된 값의 원본 기본값 또는 자동 증가 값을 확정할 수 없습니다.")
         s.expect("VALUES")
         rows = self.rows[table.name.lower()]
         while True:
-            row = s.group(s.scalar)
-            require(len(row) == len(columns), "INSERT 값과 컬럼 개수가 다릅니다.")
-            rows.append(tuple(row[index] for index in order))
+            s.expect("(")
+            row = {}
+            for i, name in enumerate(columns):
+                if i:
+                    s.expect(",")
+                col = by_name[name]
+                if name in generated and s.accept("DEFAULT"):
+                    continue
+                value = s.scalar(exact=self.mysql and is_exact_text(col))
+                row[name] = convert_value(col, value)
+            s.expect(")")
+            known = {col.id: row.get(col.name.lower(), col.default) for col in table.columns}
+            for name, col in generated.items():
+                condition, result = col.source.generated_if_null
+                calculated = known[result] if known[condition] is None else None
+                require(name not in row or row[name] == calculated,
+                        f"{table.name}.{col.name}: 저장된 생성 컬럼이 계산 결과와 다릅니다.")
+                known[col.id] = convert_value(col, calculated)
+            rows.append(tuple(known[col.id] for col in table.columns))
             self.cells += len(row)
             require(self.cells <= MAX_CELLS, "전체 셀 수 제한을 초과했습니다.")
             require(len(rows) <= MAX_ROWS, "행 수 제한을 초과했습니다.")
             if not s.accept(","):
                 break
 
+    def select_namespace(self, name):
+        require((self.namespace is None and not self.rows) or (self.namespace is not None and self.namespace.casefold() == name.casefold()),
+                "여러 데이터베이스를 전환하는 덤프는 하나의 SQLite 프로젝트로 안전하게 변환할 수 없습니다.")
+        self.namespace = name
+
     def statement(self, words):
         s = Statement(words, self.mysql)
-        if s.accept("CREATE", "TABLE"):
+        if self.mysql and s.accept("CREATE", "DATABASE"):
+            require(not self.rows, "테이블 정의 이후의 CREATE DATABASE는 지원하지 않습니다.")
+            s.accept("IF", "NOT", "EXISTS")
+            self.select_namespace(s.name())
+            if s.accept("DEFAULT", "CHARACTER", "SET"):
+                charset = s.name().lower()
+                require(charset in ("utf8", "utf8mb3", "utf8mb4"), "지원하지 않는 데이터베이스 기본 문자셋입니다.")
+                self.namespace_charset = charset
+            if s.accept("COLLATE"):
+                collation = s.name().lower()
+                require(collation.startswith(("utf8_", "utf8mb3_", "utf8mb4_")), "지원하지 않는 데이터베이스 기본 COLLATE입니다.")
+                self.namespace_collation = collation
+        elif self.mysql and s.accept("USE"):
+            self.select_namespace(s.name())
+        elif s.accept("CREATE", "TABLE"):
             self.table(s)
+        elif self.mysql and s.accept("DROP", "VIEW", "IF", "EXISTS"):
+            s.name()
+        elif self.mysql and s.accept("CREATE", "VIEW"):
+            name = s.name()
+            require("AS" in [word.upper() for word in s.values[s.pos:]],
+                    f"{name}: VIEW 정의를 식별할 수 없습니다.")
+            self.omitted_view(" ".join(words))
+            s.pos = len(s.values)
         elif s.accept("CREATE"):
             unique = s.accept("UNIQUE")
             s.expect("INDEX")
@@ -490,8 +820,15 @@ class ImportPlan:
         for table in self.design.tables:
             name = identifier(table.name)
             rows = self.rows[table.name.lower()]
-            values = ", ".join("?" for _ in table.columns)
-            db.executemany(f"INSERT INTO {name} VALUES ({values})", rows)
+            writable = [(i, column) for i, column in enumerate(table.columns)
+                        if not (column.source and column.source.generated_if_null)]
+            values = ", ".join("?" for _ in writable)
+            fields = ", ".join(identifier(col.name) for _, col in writable)
+            try:
+                db.executemany(f"INSERT INTO {name} ({fields}) VALUES ({values})",
+                               (tuple(row[i] for i, _ in writable) for row in rows))
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"{table.name}: 값 범위·CHECK·고유성·NOT NULL 제약을 SQLite에서 보존할 수 없습니다.") from exc
             def typed(row):
                 return tuple((type(value).__name__, value.hex() if type(value) is float else value) for value in row)
             require(Counter(map(typed, rows)) == Counter(map(typed, db.execute(f"SELECT * FROM {name}"))),
@@ -502,7 +839,9 @@ class ImportPlan:
                     db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)", (table.name, seq))
                 else:
                     db.execute("UPDATE sqlite_sequence SET seq=max(seq,?) WHERE name=?", (seq, table.name))
-        require(db.execute("PRAGMA foreign_key_check").fetchone() is None, "외래키 무결성 검사에 실패했습니다.")
+        failure = db.execute("PRAGMA foreign_key_check").fetchone()
+        require(failure is None, f"{failure[0] if failure else ''}: SQLite 외래키 검사에 실패했습니다. "
+                "원본 행 누락 또는 문자 비교 규칙 차이를 확인하세요.")
         require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "SQLite 무결성 검사에 실패했습니다.")
         db.commit()
 
@@ -570,13 +909,15 @@ def analyze(name, payload):
             markers = r"(?im)^\s*--[^\n]*(?:mariadb|mysql)|/\*(?:M)?!\d+"
             if re.search(markers, source):
                 dialect = "MariaDB" if re.search(r"(?im)^\s*--[^\n]*mariadb|/\*M!", source) else "MySQL"
+            elif re.search(r"(?im)\bENGINE\s*=|\bAUTO_INCREMENT\b|\bUNSIGNED\b|\bENUM\s*\(", source):
+                dialect = "MySQL"
             elif re.search(r"(?im)^\s*(?:CREATE\s+TABLE|BEGIN\b|PRAGMA\b)", source):
                 dialect = "SQLite SQL"
             require(dialect != "확인 불가", "지원하는 SQL 덤프 형식을 확인할 수 없습니다.")
             plan.report["engine"] = dialect
             plan.mysql = dialect in ("MySQL", "MariaDB")
             words = []
-            for word in tokens(source, plan.mysql, deadline):
+            for word in tokens(source, plan.mysql, deadline, view_notice=plan.omitted_view):
                 if word == ";":
                     if words:
                         plan.statement(words)

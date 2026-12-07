@@ -125,6 +125,72 @@ LOCK TABLES TAG WRITE;""")
             self.assertEqual(8, plan.sequence["tag"][1])
             self.assertTrue(any(row["level"] == "변환" for row in plan.report["findings"]))
 
+    def test_precise_domains_editing_and_dialect_output(self):
+        source = b"""-- MariaDB dump
+        CREATE TABLE client (tenant INT UNSIGNED, code VARCHAR(10), PRIMARY KEY(tenant, code))
+            ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        CREATE TABLE billing (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            tenant INT UNSIGNED NOT NULL, code VARCHAR(10) NOT NULL,
+            amount DECIMAL(43,12) NOT NULL CHECK (amount >= -10.250000000000),
+            reference BIGINT UNSIGNED UNIQUE, state ENUM('draft','paid') DEFAULT 'draft',
+            flags SET('priority','online') DEFAULT '',
+            created DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            note JSON, data VARBINARY(4), rate DOUBLE DEFAULT 0,
+            FOREIGN KEY (tenant, code) REFERENCES client(tenant, code), KEY by_client (tenant, code)
+        ) ENGINE=InnoDB AUTO_INCREMENT=12;
+        INSERT INTO client VALUES (4000000000, 'ABC');
+        INSERT INTO billing VALUES (11,4000000000,'ABC',123456789012345678901234567890.123456789012,
+            18446744073709551615,'paid','priority,online','2026-02-03 01:02:03','{}',0x01020304,0);
+        /*!50001 SET @saved_col_connection = @@collation_connection */;
+        /*!50001 SET collation_connection = utf8mb4_uca1400_ai_ci */;
+        /*!50001 CREATE ALGORITHM=UNDEFINED */
+        /*!50013 DEFINER=`root`@`localhost` SQL SECURITY DEFINER */
+        /*!50001 VIEW `paid` AS SELECT id FROM billing WHERE state='paid' */;
+        """
+        with self.client() as client:
+            report = self.upload(client, "billing.sql", source)
+            self.assertTrue(report["compatible"], report)
+            self.assertTrue(any(item["level"] == "미지원" and item["location"] == "paid" for item in report["findings"]))
+            project = client.post("/api/imports/confirm", json={"token": report["token"], "name": "Billing"}).json()
+            base = "/api/projects/" + project["id"]
+            page = client.get(base + "/database/rows/billing").json()
+            self.assertEqual(page["rows"][0][3:5], ["123456789012345678901234567890.123456789012", "18446744073709551615"])
+            self.assertEqual(page["total"], 1)
+            from uuid import uuid4
+            edit = {"request_id": str(uuid4()), "revision": page["revision"], "action": "update", "table": "billing",
+                    "key": [{"column": "id", "value": 11}], "values": [{"column": "amount", "value": "-10.25"}]}
+            self.assertEqual(client.post(base + "/database/rows", json=edit).status_code, 200)
+            current = client.get(base + "/database/rows/billing").json()
+            self.assertEqual(current["rows"][0][3], "-10.250000000000")
+            self.assertEqual(current["rows"][0][7], "2026-02-03 01:02:03")
+            edit.update(request_id=str(uuid4()), revision=current["revision"])
+            edit["values"][0]["value"] = "-10.250000000001"
+            self.assertEqual(client.post(base + "/database/rows", json=edit).status_code, 400)
+            before = client.get(base + "/design").json()
+            for dialect in ("sqlite", "mariadb", "mysql"):
+                response = client.get(base + "/design/sql", params={"dialect":dialect})
+                self.assertEqual(response.status_code, 200, response.text)
+                sql = response.json()["sql"]
+                self.assertIn("CREATE TABLE", sql)
+                if dialect != "sqlite":
+                    self.assertIn("DECIMAL(43,12)", sql)
+                    self.assertIn("BIGINT UNSIGNED", sql)
+                    self.assertIn("ON UPDATE CURRENT_TIMESTAMP", sql)
+            self.assertEqual(before, client.get(base + "/design").json())
+
+    def test_specific_import_blocks(self):
+        for ddl, reason in (
+            ("CREATE TABLE t (a BIGINT UNSIGNED); INSERT INTO t VALUES (18446744073709551616);", "정수 범위"),
+            ("CREATE TABLE t (a VARCHAR(2)); INSERT INTO t VALUES ('toolong');", "길이 제한"),
+            ("CREATE TABLE t (a SET('a,b'));", "쉼표"),
+            ("CREATE TABLE t (a DATETIME DEFAULT UUID());", "리터럴"),
+        ):
+            with self.subTest(ddl=ddl):
+                plan = analyze("test.sql", ("-- MySQL dump\n" + ddl).encode())
+                self.assertFalse(plan.report["compatible"], plan.report)
+                self.assertIn(reason, plan.report["findings"][-1]["reason"])
+
     def test_unsupported_and_invalid_files(self):
         examples = [
             ("broken.db", b"SQLite format 3\x00" + b"\0" * 100),
@@ -132,7 +198,7 @@ LOCK TABLES TAG WRITE;""")
             ("bad.sql", b"CREATE TABLE t(id INTEGER); ATTACH DATABASE 'other.db' AS other;"),
             ("bad.sql", b"CREATE TABLE t(id INTEGER, z INTEGER GENERATED ALWAYS AS (id));"),
             ("bad.sql", b"CREATE TABLE t(id INTEGER); CREATE TRIGGER x AFTER INSERT ON t BEGIN SELECT 1; END;"),
-            ("bad.sql", b"-- MariaDB dump\nCREATE TABLE t(a DECIMAL(10,2));"),
+            ("bad.sql", b"-- MariaDB dump\nCREATE TABLE t(a DECIMAL(10,2)); INSERT INTO t VALUES (123456789.123);"),
             ("bad.sql", b"-- MySQL dump\nCREATE TABLE t(id INTEGER); CREATE PROCEDURE p() SELECT 1;"),
             ("bad.sql", b"CREATE TABLE t(id INTEGER UNIQUE); INSERT INTO t VALUES(1),(1);"),
             ("bad.sql", b"CREATE TABLE t(name TEXT); INSERT INTO t VALUES ('unterminated);"),
@@ -148,6 +214,69 @@ LOCK TABLES TAG WRITE;""")
             self.assertEqual(422, client.post("/api/imports/analyze", headers={"X-Import-Filename": "..%2Ftest.sql"},
                                              content=b"SELECT 1").status_code)
             self.assertEqual([], client.get("/api/projects").json())
+
+    def test_mariadb_versioned_namespace_and_derived_constraints(self):
+        payload = br"""/*M!999999\- enable the sandbox mode */
+        -- MariaDB dump
+        /*!40101 SET NAMES utf8mb4 */;
+        /*!40103 SET TIME_ZONE='+00:00' */;
+        /*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
+        CREATE DATABASE /*!32312 IF NOT EXISTS*/ sample /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci */;
+        USE sample;
+        CREATE TABLE records (
+            id int NOT NULL PRIMARY KEY, code varchar(4), state smallint, prior_id int,
+            effective_date date,
+            copied date GENERATED ALWAYS AS (CASE WHEN prior_id IS NULL THEN effective_date END) STORED,
+            changed datetime(6) DEFAULT current_timestamp(6) ON UPDATE current_timestamp(6),
+            amount decimal(22,4),
+            CONSTRAINT `range and code` CHECK (state BETWEEN 1 AND 3 AND code REGEXP '^[0-9]{4}$'),
+            CHECK (state <> 2 OR amount >= 0)
+        );
+        INSERT INTO records VALUES (1,'0123',2,NULL,'2026-01-03','2026-01-03','2026-01-03 09:01:00.012345',922337203685477.1000);
+        INSERT INTO records (id,code,state,prior_id,effective_date,changed,amount)
+        VALUES (2,'0000',1,1,'2026-01-03','2026-01-03 09:01:00.012345',0);
+        USE sample;
+        /*!50001 CREATE ALGORITHM=UNDEFINED */
+        /*!50013 SQL SECURITY INVOKER */
+        /*!50001 VIEW overview AS SELECT id FROM records */;
+        """
+        plan = analyze("mariadb.sql", payload)
+        self.assertTrue(plan.report["compatible"], plan.report)
+        self.assertTrue(any(x["level"] == "미지원" and x["location"] == "overview" for x in plan.report["findings"]))
+        from backend.design import compile_sql
+        from backend.sql_export import export_sql
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript(compile_sql(plan.design))
+            plan.restore(db)
+            self.assertEqual(db.execute("SELECT copied,changed,amount FROM records WHERE id=1").fetchone(),
+                             ("2026-01-03", "2026-01-03 09:01:00.012345", "922337203685477.1000"))
+            db.execute("UPDATE records SET prior_id=1 WHERE id=1")
+            self.assertIsNone(db.execute("SELECT copied FROM records WHERE id=1").fetchone()[0])
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE records SET code='xyz' WHERE id=1")
+            db.execute("INSERT INTO records (id,code,state) VALUES (3,'0123',1)")
+            self.assertRegex(db.execute("SELECT changed FROM records WHERE id=3").fetchone()[0], r"\.\d{6}$")
+        for dialect in ("mariadb", "mysql"):
+            ddl = export_sql(plan.design, dialect)["sql"]
+            self.assertIn("CURRENT_TIMESTAMP(6)", ddl)
+            self.assertIn("GENERATED ALWAYS AS", ddl)
+
+    def test_unsupported_executable_directives_remain_blocked(self):
+        statements = (
+            b"/*!40101 SET SQL_MODE='NO_BACKSLASH_ESCAPES' */;",
+            b"/*!40101 SET GLOBAL max_connections=50 */;",
+            b"/*!40101 SET TIME_ZONE='+09:00' */;",
+            b"/*!40101 DROP TABLE protected_data */;",
+            b"CREATE DATABASE another; USE different;",
+        )
+        with self.client() as client:
+            for statement in statements:
+                report = self.upload(client, "unsafe.sql",
+                                     b"-- MariaDB dump\n" + statement + b"\nCREATE TABLE sample (id int);")
+                self.assertFalse(report["compatible"], report)
+                self.assertIsNone(report["token"])
+            self.assertEqual(client.get("/api/projects").json(), [])
+            self.assertFalse((self.root / "project-databases").exists())
 
 
 if __name__ == "__main__":

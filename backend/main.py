@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 from contextlib import asynccontextmanager, closing, contextmanager
@@ -9,7 +10,6 @@ from pathlib import Path
 from threading import BoundedSemaphore, Lock
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
-from urllib.parse import unquote
 from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
@@ -18,13 +18,16 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from backend.agent import AgentResult, openai_agent
-from backend.data import DataError, ProjectData, Query, RowBatch, RowChange
-from backend.design import Batch, Design, apply_batch, compile_sql, validate_design
-from backend.importer import MAX_BYTES, analyze
+from backend.data import MAX_BATCH, DataError, ProjectData, Query, RowBatch, RowChange, publish_sqlite
+from backend.design import Batch, Design, Shape, apply_batch, compare_design, compile_sql, validate_design
+from backend.importer import analyze
+from backend.tabular_api import read_upload, register_tabular_routes
+from backend.sql_export import export_sql, sqlite_projection
+from backend.production import AILimit, Production, metered_openai
 from backend.migration import migration_plan
 from backend.review import diagnosis, rules, serialize, structured
 from openai import OpenAI
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from starlette.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,7 +69,54 @@ class DirectDesign(Batch):
     version: int = Field(ge=0)
 
 
-def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_agent):
+def design_scalars(draft, convert):
+    """Transform scalar values at the browser boundary without changing the stored schema."""
+    if not isinstance(draft, dict) or not isinstance(draft.get("tables"), list):
+        return draft
+
+    def translate(row, field, transform):
+        return {**row, field: transform(row[field])} if isinstance(row, dict) and field in row else row
+
+    def columns(rows):
+        return [translate(row, "default", convert) for row in rows] if isinstance(rows, list) else rows
+
+    def checks(rows):
+        return [
+            translate(row, "values", lambda values: [convert(value) for value in values] if isinstance(values, list) else values)
+            for row in rows
+        ] if isinstance(rows, list) else rows
+
+    return {**draft, "tables": [translate(translate(table, "columns", columns), "checks", checks) for table in draft["tables"]]}
+
+
+def encode_design(version, design, exact=False):
+    draft = design.model_dump()
+    if exact:
+        draft = design_scalars(draft, lambda value: {"integer64": str(value)}
+                               if type(value) is int and abs(value) > 2**53 - 1 else value)
+    return dict(version=version, **draft, sql=compile_sql(design) if design.tables else "")
+
+
+class DirectSnapshot(Shape):
+    request_id: UUID = Field(strict=False)
+    version: int = Field(ge=0)
+    draft: Design
+
+    @field_validator("draft", mode="before")
+    @classmethod
+    def decode_exact_integers(cls, draft):
+        def decode(value):
+            if isinstance(value, dict) and set(value) == {"integer64"}:
+                raw = value["integer64"]
+                if not isinstance(raw, str) or not re.fullmatch(r"-?[0-9]{1,19}", raw) or not -(2**63) <= int(raw) < 2**63:
+                    raise ValueError("SQLite 정수 범위를 벗어났습니다.")
+                return int(raw)
+            return value
+        return design_scalars(draft, decode)
+
+
+def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_agent, mode=None):
+    production = Production(mode or ("development" if db_path is not None else os.getenv("CHATDBT_MODE", "production")))
     db_path = Path(db_path) if db_path else Path(os.getenv("CHATDBT_DATA_DIR", ROOT / "storage")) / "workspace.sqlite3"
     static_path = Path(static_path) if static_path else ROOT / "frontend" / "dist"
     data = ProjectData(db_path.resolve().parent / "project-databases")
@@ -84,6 +134,7 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
 
     @asynccontextmanager
     async def lifespan(_):
+        production.configure()
         db_path.parent.mkdir(parents=True, exist_ok=True)
         with transaction() as conn:
             conn.execute("PRAGMA journal_mode = WAL")
@@ -144,7 +195,13 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
                 conn.execute("ALTER TABLE turns ADD COLUMN work_json TEXT")
         yield
 
-    app = FastAPI(title="ChatDBT v2", version="0.1.0", lifespan=lifespan)
+    docs = {} if production.mode == "development" else dict(docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="ChatDBT v2", version="0.1.0", lifespan=lifespan, **docs)
+    production.install(app, static_path)
+
+    @app.api_route("/healthz", methods=["GET", "HEAD"], include_in_schema=False)
+    def healthcheck():
+        return {"status": "ok"}
 
     @app.exception_handler(DataError)
     async def data_error(_, exc):
@@ -154,7 +211,7 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
         row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "프로젝트를 찾을 수 없습니다.")
-        return dict(row)
+        return {key: row[key] for key in ("id", "name", "created_at")}
 
     def expire_pending(conn, project_id, now):
         conn.execute("""UPDATE turns SET status='failed' WHERE project_id=?
@@ -162,9 +219,10 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
 
     def load_design(conn, project_id):
         row = conn.execute("SELECT version,design FROM designs WHERE project_id=?", (project_id,)).fetchone()
-        return (row["version"], Design.model_validate_json(row["design"])) if row else (0, Design())
+        return (row["version"], sqlite_projection(Design.model_validate_json(row["design"]))) if row else (0, Design())
 
     def store_design(conn, project_id, version, design):
+        design = sqlite_projection(design)
         validate_design(design)
         current, _ = load_design(conn, project_id)
         if current != version:
@@ -178,35 +236,33 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
         data["work"] = json.loads(row["work_json"]) if row["work_json"] else None
         return data
 
+    def remember_import(plan):
+        token = str(uuid4())
+        now = time.monotonic()
+        with import_lock:
+            for key, (expires, _) in list(pending_imports.items()):
+                if expires <= now:
+                    del pending_imports[key]
+            if len(pending_imports) >= 2:
+                pending_imports.pop(next(iter(pending_imports)))
+            pending_imports[token] = (now + 600, plan)
+        return token
+
+    def forget_import(token):
+        with import_lock:
+            pending_imports.pop(token, None)
+
     def prepare_import(filename, payload):
         plan = analyze(filename, payload)
-        token = None
-        if plan.report["compatible"]:
-            token = str(uuid4())
-            now = time.monotonic()
-            with import_lock:
-                for key, (expires, _) in list(pending_imports.items()):
-                    if expires <= now:
-                        del pending_imports[key]
-                if len(pending_imports) >= 2:
-                    pending_imports.pop(next(iter(pending_imports)))
-                pending_imports[token] = (now + 600, plan)
+        token = remember_import(plan) if plan.report["compatible"] else None
         return {"token": token, **plan.report}
 
     @app.post("/api/imports/analyze")
     async def analyze_import(request: Request, x_import_filename: Annotated[str, Header(min_length=1, max_length=2160)]):
-        filename = unquote(x_import_filename)
-        if len(filename) > 180 or any(ch in filename for ch in ("/", "\\")) or any(ord(ch) < 32 for ch in filename):
-            raise HTTPException(422, "파일 이름이 올바르지 않습니다.")
         if not import_slots.acquire(blocking=False):
             raise HTTPException(429, "다른 파일을 분석 중입니다. 잠시 후 다시 시도해 주세요.")
         try:
-            payload = bytearray()
-            async for chunk in request.stream():
-                if len(chunk) > MAX_BYTES - len(payload):
-                    raise HTTPException(413, "가져올 수 있는 파일 크기는 최대 8 MiB입니다.")
-                payload.extend(chunk)
-            return await run_in_threadpool(prepare_import, filename, bytes(payload))
+            return await run_in_threadpool(prepare_import, *await read_upload(request, x_import_filename))
         finally:
             import_slots.release()
 
@@ -239,9 +295,9 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
                         conn.execute("INSERT INTO project_imports(project_id,token,report) VALUES(?,?,?)",
                                      (project_id, token, json.dumps(plan.report, ensure_ascii=False)))
                         result = project(conn, project_id)
-                        os.link(staged.path(project_id), path)
+                        publish_sqlite(staged.path(project_id), path)
                         linked = True
-                        staged.path(project_id).unlink()
+                        staged.path(project_id).unlink(missing_ok=True)
                 del pending_imports[token]
                 return result
             except (ValueError, sqlite3.Error, OSError, DataError) as exc:
@@ -267,7 +323,8 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
         with transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             project(conn, project_id)
-            return data.build(project_id, *load_design(conn, project_id))
+            version, design = load_design(conn, project_id)
+            return data.build(project_id, version, design)
 
     @app.post("/api/projects/{project_id}/database/apply")
     def apply_database_design(project_id: str):
@@ -366,14 +423,24 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
                             background=BackgroundTask(Path(name).unlink, missing_ok=True))
 
     @app.get("/api/projects/{project_id}/design")
-    def project_design(project_id: str):
+    def project_design(project_id: str, exact: bool = False):
         with transaction() as conn:
             project(conn, project_id)
             version, design = load_design(conn, project_id)
-            return dict(version=version, **design.model_dump(), sql=compile_sql(design) if design.tables else "")
+            return encode_design(version, design, exact)
+
+    @app.get("/api/projects/{project_id}/design/sql")
+    def design_sql(project_id: str, dialect: Literal["sqlite", "mariadb", "mysql"] = "sqlite"):
+        with transaction() as conn:
+            project(conn, project_id)
+            version, design = load_design(conn, project_id)
+        try:
+            return dict(version=version, dialect=dialect, **export_sql(design, dialect))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @app.post("/api/projects/{project_id}/design/edits")
-    def edit_design(project_id: str, payload: DirectDesign):
+    def edit_design(project_id: str, payload: DirectDesign | DirectSnapshot):
         rid = str(payload.request_id)
         with transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -389,14 +456,28 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
                 raise HTTPException(409, "다른 작업이 설계를 변경했습니다. 새로고침 후 다시 시도해 주세요.")
             if conn.execute("SELECT 1 FROM proposals WHERE project_id=?", (project_id,)).fetchone():
                 raise HTTPException(409, "채팅의 기존 설계 제안을 먼저 처리해 주세요.")
+            expire_pending(conn, project_id, time.time())
+            if conn.execute("SELECT 1 FROM turns WHERE project_id=? AND status='pending'", (project_id,)).fetchone():
+                raise HTTPException(409, "진행 중인 AI 요청이 완료된 뒤 설계를 저장해 주세요.")
+            counts = None
             try:
-                candidate, changes, risks = apply_batch(design, payload)
+                if isinstance(payload, DirectSnapshot):
+                    candidate = payload.draft
+                    counts, risks = compare_design(design, candidate, data.has_database(project_id))
+                    changes = []
+                else:
+                    candidate, changes, risks = apply_batch(design, payload)
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
             outcome = dict(request_id=rid, status="confirmation" if risks else "applied",
                            changes=changes, risks=risks)
             if not risks and candidate != design:
                 store_design(conn, project_id, version, candidate)
+            if counts is not None:
+                outcome["counts"] = counts
+                if not risks:
+                    current_version, current_design = load_design(conn, project_id)
+                    outcome["design"] = encode_design(current_version, current_design, exact=True)
             conn.execute("INSERT INTO direct_design_edits VALUES(?,?,?,?,?,?)",
                          (project_id, rid, version, payload.model_dump_json(),
                           candidate.model_dump_json() if risks else None, json.dumps(outcome)))
@@ -406,16 +487,15 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
         project(conn, project_id)
         version, design = load_design(conn, project_id)
         if target == "built":
-            with data.connect(project_id) as db:
-                metadata, design = data.state(db)
-                version = metadata["built_version"]
+            metadata, design = data.built_snapshot(project_id)
+            version = metadata["built_version"]
         return version, design
 
     def ai_client():
         key = os.getenv("OPENAI_API_KEY")
         if not key:
             raise HTTPException(503, "서버에 OpenAI API 키를 설정해 주세요.")
-        return OpenAI(api_key=key, timeout=60, max_retries=0)
+        return metered_openai(OpenAI(api_key=key, timeout=60, max_retries=0), production)
 
     def latest_diagnosis(conn, project_id, target):
         row = conn.execute("SELECT report FROM design_diagnoses WHERE project_id=? AND target=?",
@@ -440,9 +520,11 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
         if target == "draft":
             for row in reversed(turns):
                 work = json.loads(row["work_json"] or "{}")
-                if ((work.get("status") == "applied" and work.get("analysis")) or
-                        (work.get("status") == "analysis" and work.get("analysis", {}).get("closed") == "resolved")):
+                if work.get("analysis") and (work.get("status") in ("applied", "failed", "confirmation") or
+                                             work.get("analysis", {}).get("closed") == "resolved"):
                     requirements.append(row["message"])
+        with transaction() as conn:
+            project(conn, project_id)
         deterministic = rules(design)
         items = serialize(deterministic, "rule")
         failure = None
@@ -450,6 +532,8 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
             with ai_client() as client:
                 findings = diagnosis(client, os.getenv("OPENAI_MODEL", "gpt-4.1-mini"), design, requirements, deterministic)
             items.extend(serialize(findings, "ai"))
+        except AILimit:
+            raise
         except Exception as exc:
             failure = "AI 진단을 완료하지 못했습니다. 규칙 기반 결과만 표시합니다."
             logging.getLogger(__name__).warning("Diagnosis failed type=%s", type(exc).__name__)
@@ -471,8 +555,10 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
         if not report or report["version"] != version:
             raise HTTPException(409, "최신 초안을 다시 진단해 주세요.")
         finding = next((item for item in report["items"] if item["id"] == str(finding_id)), None)
-        if not finding or not finding["fixable"]:
+        if not finding or not finding["fixable"] or finding["severity"] == "note":
             raise HTTPException(404, "적용 가능한 개선 항목이 없습니다.")
+        with transaction() as conn:
+            project(conn, project_id)
         try:
             with ai_client() as client:
                 batch = structured(client, os.getenv("OPENAI_MODEL", "gpt-4.1-mini"), Batch,
@@ -495,9 +581,9 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
             current, _ = snapshot(conn, project_id, "draft")
             if current != version:
                 raise HTTPException(409, "개선안을 만드는 동안 설계가 변경되었습니다.")
-            if data.path(project_id).is_file():
-                with data.connect(project_id) as db:
-                    _, built = data.state(db)
+            project(conn, project_id)
+            if data.has_database(project_id):
+                _, built = data.built_snapshot(project_id)
                 try:
                     migration_plan(built, candidate)
                     outcome["migration"] = "초안 저장 후 별도로 실제 DB 반영을 요청할 수 있습니다."
@@ -538,7 +624,16 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
                     raise HTTPException(409, "이미 처리된 설계 변경입니다.")
                 return outcome
             if payload.approve:
-                store_design(conn, project_id, row["base_version"], Design.model_validate_json(row["design"]))
+                if "counts" in outcome:
+                    expire_pending(conn, project_id, time.time())
+                    if conn.execute("SELECT 1 FROM turns WHERE project_id=? AND status='pending'", (project_id,)).fetchone() or conn.execute(
+                        "SELECT 1 FROM proposals WHERE project_id=?", (project_id,)
+                    ).fetchone():
+                        raise HTTPException(409, "채팅의 기존 설계 요청을 먼저 처리해 주세요.")
+                candidate = Design.model_validate_json(row["design"])
+                store_design(conn, project_id, row["base_version"], candidate)
+                if "counts" in outcome:
+                    outcome["design"] = encode_design(row["base_version"] + 1, candidate, exact=True)
             outcome["status"] = decision
             conn.execute("UPDATE direct_design_edits SET design=NULL,outcome=? WHERE project_id=? AND request_id=?",
                          (json.dumps(outcome), project_id, rid))
@@ -569,13 +664,13 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "ai_configured": bool(os.getenv("OPENAI_API_KEY")),
+        return {"status": "ok", "auth_required": production.mode == "production", "ai_configured": bool(os.getenv("OPENAI_API_KEY")),
                 "model": os.getenv("OPENAI_MODEL", "gpt-4.1-mini")}
 
     @app.get("/api/projects")
     def projects():
         with transaction() as conn:
-            return [dict(row) for row in conn.execute("SELECT * FROM projects ORDER BY created_at DESC,rowid DESC")]
+            return [dict(row) for row in conn.execute("SELECT id,name,created_at FROM projects ORDER BY created_at DESC,rowid DESC")]
 
     @app.post("/api/projects", status_code=201)
     def create_project(payload: ProjectInput):
@@ -613,6 +708,9 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
     @app.post("/api/projects/{project_id}/chat")
     def chat(project_id: str, payload: ChatInput):
         rid, now = str(payload.request_id), time.time()
+        dummy = re.fullmatch(r"더미 데이터 생성 · 테이블: ([A-Za-z_가-힣][A-Za-z_0-9가-힣]{0,62}) · ([0-9]{1,3})행(?:\n조건: ([\s\S]+))?", payload.message)
+        if dummy and not 1 <= int(dummy[2]) <= MAX_BATCH:
+            raise HTTPException(422, f"더미 데이터는 1~{MAX_BATCH}행까지 요청할 수 있습니다.")
         with transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             project(conn, project_id)
@@ -626,6 +724,12 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
             if conn.execute("SELECT 1 FROM proposals WHERE project_id=?", (project_id,)).fetchone():
                 raise HTTPException(409, "기존 설계 변경 제안을 먼저 적용하거나 취소해 주세요.")
             version, design = load_design(conn, project_id)
+            if dummy:
+                if not data.has_database(project_id):
+                    raise HTTPException(409, "더미 데이터를 생성하려면 실제 DB를 먼저 구축해 주세요.")
+                _, built = data.built_snapshot(project_id)
+                if not any(table.name == dummy[1] for table in built.tables):
+                    raise HTTPException(422, "실제 DB에 대상 테이블이 없습니다.")
             if conn.execute("SELECT 1 FROM turns WHERE project_id=? AND status='pending'", (project_id,)).fetchone():
                 raise HTTPException(409, "이 프로젝트의 답변을 생성 중입니다.")
             if row:
@@ -703,6 +807,10 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
                     return data.build(project_id, current, current_design)
                 if name == "query_database":
                     return data.query(project_id, arguments.sql, for_ai=True)
+                if dummy and (not isinstance(arguments, RowBatch) or not arguments.synthetic or arguments.matching
+                              or arguments.changes or any(group.table != dummy[1] for group in arguments.inserts)
+                              or sum(len(group.rows) for group in arguments.inserts) != int(dummy[2])):
+                    raise DataError(f"{dummy[1]} 테이블에만 더미 데이터 {dummy[2]}행을 일괄 추가해야 합니다.")
                 revision, preview = data.preview(project_id, arguments)
                 return dict(status="staged", revision=revision, preview=preview)
 
@@ -715,14 +823,16 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
             if respond is not None:
                 result = AgentResult(respond(history))
             else:
-                result = agent(history, design, database_tool, tool_trace, pending_quotes) if agent is openai_agent else agent(history, design)
+                result = (agent(history, design, database_tool, tool_trace, pending_quotes,
+                                (dummy[1], int(dummy[2])) if dummy else None, client_factory=ai_client)
+                          if agent is openai_agent else agent(history, design))
         except Exception as error:
             logging.getLogger(__name__).warning("Chat failed request=%s type=%s", rid, type(error).__name__)
             with transaction() as conn:
                 conn.execute("""UPDATE turns SET status='failed' WHERE id=? AND project_id=?
                     AND request_id=? AND started_at=? AND status='pending'""", (turn_id, project_id, rid, now))
-            if isinstance(error, RuntimeError) and str(error) == "missing_key":
-                raise HTTPException(503, "서버에 OpenAI API 키가 설정되지 않았습니다.") from error
+            if isinstance(error, HTTPException):
+                raise
             raise HTTPException(502, "AI 답변을 받지 못했습니다. 저장된 메시지로 다시 시도해 주세요.") from error
         finally:
             if tool_trace:
@@ -757,11 +867,16 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
                     else:
                         store_design(conn, project_id, version, result.design)
                         work = dict(status="applied", changes=result.changes)
+                        reply = "검증한 설계 변경을 저장했습니다. 실제 SQLite 데이터베이스의 구조 반영은 데이터 탭에서 진행할 수 있습니다."
                 except ValueError as error:
                     work = dict(status="failed", errors=[str(error)])
                     reply = "변경을 적용하지 않았습니다. 아래 검증 결과를 확인해 주세요."
             elif result.errors:
                 work = dict(status="failed", errors=result.errors)
+                if result.analysis:
+                    reply = "설계 변경을 저장하지 않았습니다. 아래의 검사 결과를 확인해 주세요."
+            if dummy and not result.data_proposal and work is None:
+                work = dict(status="failed", errors=["검증을 통과한 생성 제안이 없습니다. 데이터는 변경되지 않았습니다."])
             if result.data_proposal:
                 revision, change, preview = result.data_proposal
                 proposed = save_data_proposal(conn, project_id, rid, revision, change, preview)
@@ -780,6 +895,8 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
             conn.execute("UPDATE turns SET status='completed',reply=?,work_json=? WHERE id=?",
                          (reply, json.dumps(work, ensure_ascii=False) if work else None, turn_id))
         return dict(request_id=rid, message=payload.message, status="completed", reply=reply, work=work)
+
+    register_tabular_routes(app, data, transaction, project, import_slots, remember_import, forget_import, ai_client)
 
     @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
     def unknown_api():

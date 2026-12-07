@@ -1,3 +1,4 @@
+export type SqlDialect = "sqlite" | "mariadb" | "mysql"
 export type Project = { id: string; name: string; created_at: string }
 export type Cell = string | number | boolean | null | { blob_bytes: number } | { integer64: string }
 export type Result = { columns: string[]; rows: Cell[][]; truncated: boolean; elapsed_ms?: number; sql?: string }
@@ -17,7 +18,7 @@ export type Work = { status: 'applied' | 'confirmation' | 'cancelled' | 'failed'
   analysis?: Analysis;
   data_events?: DataEvent[]; data_proposal?: DataProposal; data_outcome?: { changed?: number } }
 export type Turn = { request_id: string; message: string; status: 'pending' | 'failed' | 'completed'; reply: string | null; work?: Work | null }
-export type Health = { status: 'ok'; ai_configured: boolean; model: string }
+export type Health = { status: 'ok'; ai_configured: boolean; model: string; auth_required?: boolean }
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -30,6 +31,7 @@ export async function api<T>(path: string, method = 'GET', body?: object): Promi
     method,
     ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
   })
+  if (res.status === 401 && window.location.pathname !== '/login') window.location.replace('/login')
   if (res.status === 204) return undefined as T
   const data = await res.json().catch(() => null)
   if (!res.ok) {

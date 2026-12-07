@@ -1,11 +1,13 @@
+import { DummyDataDialog } from './DummyDataDialog'
+import { DatabaseImport } from './DatabaseImport'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Check, Copy, Database, Download, Play, RotateCcw } from 'lucide-react'
+import { Check, Copy, Database, Download, Play, Sparkles, RotateCcw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { api, type Cell, type DataProposal, type Result } from '@/lib/api'
 import { SqlEditor } from './SqlEditor'
 
 type Status = { status: 'built' | 'unbuilt' | 'outdated'; design_version: number; built_version: number | null; built_at: string | null; revision: number | null }
-type Column = { name: string; type: string; nullable: boolean; pk: number; default: string | null }
+type Column = { read_only?: boolean; source?: { type: string }; name: string; type: string; nullable: boolean; pk: number; default: string | null }
 type Table = { name: string; columns: Column[]; primary_key: string[] }
 type Page = Result & { total: number; revision: number; table: Table }
 type ValueInput = { mode: 'omit' | 'value' | 'null'; text: string }
@@ -14,6 +16,8 @@ const emptyInput: ValueInput = { mode: 'omit', text: '' }
 const errorText = (error: unknown) => error instanceof Error ? error.message : '요청에 실패했습니다.'
 const scalar = (value: Cell): value is string | number | boolean | null => typeof value !== 'object' || value === null
 const stableKey = (value: Cell) => scalar(value) && value !== null && (typeof value !== 'number' || !Number.isInteger(value) || Number.isSafeInteger(value))
+const editableKey = (value: Cell, sourceType?: string) =>
+  value && typeof value === 'object' && 'integer64' in value && sourceType === 'BIGINT' ? value.integer64 : value
 const valueText = (value: Cell) => value !== null && typeof value === 'object'
   ? 'integer64' in value ? value.integer64 : `BLOB (${value.blob_bytes} B)` : String(value)
 
@@ -58,7 +62,7 @@ export function ResultGrid({ result, actions, offset = 0, primaryKey = [] }: { r
 
 function inputValue(input: ValueInput, column: Column) {
   if (input.mode === 'null') return null
-  if (column.type === 'TEXT') return input.text
+  if (column.type === 'TEXT' || column.source?.type === 'BIGINT') return input.text
   if (column.type === 'BLOB') throw new Error('이 입력 화면에서는 BLOB 값을 변경할 수 없습니다.')
   if (!input.text.trim()) throw new Error(`${column.name}: 숫자를 입력해 주세요.`)
   const number = Number(input.text)
@@ -67,9 +71,12 @@ function inputValue(input: ValueInput, column: Column) {
   return number
 }
 
-export function DatabaseWorkspace({ projectId, mode, refreshToken, onDatabaseChange }: { projectId: string; mode: 'data' | 'sql';
-  refreshToken: unknown; onDatabaseChange: () => void }) {
+export function DatabaseWorkspace({ projectId, mode, refreshToken, onDatabaseChange, onGenerateDummy, dummyBlocked, dummyPending }: { projectId: string; mode: 'data' | 'sql';
+  refreshToken: unknown; onDatabaseChange: () => void
+  onGenerateDummy: (table: string, count: number, conditions: string) => void; dummyBlocked: boolean; dummyPending: boolean }) {
   const root = '/projects/' + projectId + '/database'
+  const [showDummy, setShowDummy] = useState(false)
+  const [importTable, setImportTable] = useState<string | null>(null)
   const [status, setStatus] = useState<Status | null>(null)
   const [tables, setTables] = useState<Table[]>([])
   const [table, setTable] = useState('')
@@ -91,12 +98,12 @@ export function DatabaseWorkspace({ projectId, mode, refreshToken, onDatabaseCha
     api<Status>(root).then(async next => {
       if (!active) return
       setStatus(next)
-      if (mode === 'data' && next.status !== 'unbuilt') {
+      if (mode === 'data' && (next.status === 'built' || next.status === 'outdated')) {
         const schema = await api<{ tables: Table[] }>(root + '/schema')
         if (!active) return
         setTables(schema.tables)
         setTable(current => schema.tables.some(item => item.name === current) ? current : schema.tables[0]?.name ?? '')
-      }
+      } else { setTables([]); setTable(''); setPage(null) }
     }).catch(reason => { if (active) setError(errorText(reason)) })
     return () => { active = false }
   }, [root, mode, refreshToken, reload])
@@ -125,7 +132,7 @@ export function DatabaseWorkspace({ projectId, mode, refreshToken, onDatabaseCha
     const values = Object.entries(editor.values).filter(([, input]) => input.mode !== 'omit')
       .map(([column, input]) => ({ column, value: inputValue(input, page.table.columns.find(col => col.name === column)!) }))
     const key = editor.row ? page.table.primary_key.map(column => {
-      const value = editor.row![page.columns.indexOf(column)]
+      const value = editableKey(editor.row![page.columns.indexOf(column)], page.table.columns.find(col => col.name === column)?.source?.type)
       if (!stableKey(value)) throw new Error('이 행을 안전하게 식별할 수 없습니다.')
       return { column, value }
     }) : []
@@ -135,17 +142,22 @@ export function DatabaseWorkspace({ projectId, mode, refreshToken, onDatabaseCha
     setMessage(`${outcome.changed}개 행을 변경했습니다.`)
   }
 
-  const built = status && status.status !== 'unbuilt'
+  const built = status?.status === 'built' || status?.status === 'outdated'
   const runQuery = () => void run(async () => {
     if (!sql.trim() || proposal) return
     setResult(null); setResult(await api<Result>(root + '/query', 'POST', { sql }))
   })
   return <section className="db-workspace" aria-label={mode === 'data' ? '실제 데이터 관리' : '실제 SQL 실행'}>
+    {importTable && <DatabaseImport target={{ projectId, table: importTable }} close={() => setImportTable(null)}
+      openProject={() => setImportTable(null)} inserted={counts => {
+        setImportTable(null); setMessage(`${counts.row_count}행을 등록했습니다.`); refresh(); onDatabaseChange()
+      }} />}
+
     <header className="db-toolbar db-status-bar">
       <strong><Database size={15} />{status ? { built: '구축 완료', unbuilt: '미구축', outdated: '설계 변경 미반영' }[status.status] : 'DB 상태 확인 중…'}</strong>
       {built && <span className="muted">적용 버전 {status.built_version} / 설계 버전 {status.design_version} · {new Date(status.built_at!).toLocaleString()}</span>}
       {status?.status === 'unbuilt' && <Button disabled={busy || !status.design_version} onClick={() => void run(async () => {
-        setStatus(await api<Status>(root + '/build', 'POST')); refresh(); onDatabaseChange()
+        try { setStatus(await api<Status>(root + '/build', 'POST')) } finally { refresh(); onDatabaseChange() }
       })}>DB 구축</Button>}
       {status?.status === 'outdated' && <Button variant="outline" disabled={busy} onClick={() => void run(async () => {
         setStatus(await api<Status>(root + '/apply', 'POST')); setEditor(null); refresh(); onDatabaseChange()
@@ -163,15 +175,24 @@ export function DatabaseWorkspace({ projectId, mode, refreshToken, onDatabaseCha
         }}>{tables.map(item => <option key={item.name}>{item.name}</option>)}</select></label>
         <Button variant="outline" disabled={busy} onClick={() => { setEditor(null); refresh() }}><RotateCcw /> 새로고침</Button>
         <Button disabled={!page || busy} onClick={() => edit('insert')}>행 추가</Button>
+        <Button variant="outline" disabled={!table || busy || !!editor} onClick={() => setImportTable(table)}>Excel·CSV 일괄 등록</Button>
+        <Button variant="outline" disabled={!table || busy || !!editor || dummyBlocked || dummyPending}
+          onClick={() => setShowDummy(true)}><Sparkles /> 더미 데이터 생성</Button>
+        {dummyPending && <span className="muted" role="status">더미 데이터를 생성하고 있습니다…</span>}
       </div>
+      {showDummy && <DummyDataDialog tables={tables.map(item => item.name)} initialTable={table}
+        close={() => setShowDummy(false)} generate={(target, count, conditions) => {
+          setShowDummy(false)
+          onGenerateDummy(target, count, conditions)
+        }} />}
       {page && <>
         <details><summary>컬럼 정보</summary><ul>{page.table.columns.map(col => <li key={col.name}>
-          {col.name} · {col.type} {col.pk > 0 && `· PK ${col.pk}`} {!col.nullable && '· NOT NULL'}
+          {col.name} · {col.type}{col.source && col.source.type !== col.type && " · 원본 " + col.source.type} {col.pk > 0 && `· PK ${col.pk}`} {!col.nullable && '· NOT NULL'}
           {col.default !== null && ' · DEFAULT ' + col.default}
         </li>)}</ul></details>
         <ResultGrid result={page} offset={offset} primaryKey={page.table.primary_key} actions={row => {
           const allowed = page.table.primary_key.length > 0 &&
-            page.table.primary_key.every(column => stableKey(row[page.columns.indexOf(column)]))
+            page.table.primary_key.every(column => stableKey(editableKey(row[page.columns.indexOf(column)], page.table.columns.find(col => col.name === column)?.source?.type)))
           return <div className="db-toolbar">
             <Button variant="outline" disabled={!allowed || busy} onClick={() => edit('update', row)}>수정</Button>
             <Button variant="outline" disabled={!allowed || busy} onClick={() => edit('delete', row)}>삭제</Button>
@@ -187,7 +208,9 @@ export function DatabaseWorkspace({ projectId, mode, refreshToken, onDatabaseCha
           <strong>{{ insert: '행 추가', update: '행 수정', delete: '행 삭제 확인' }[editor.action]} · {table}</strong>
           {editor.row && <p className="muted">{page.table.primary_key.map(col =>
             `${col}=${JSON.stringify(editor.row![page.columns.indexOf(col)])}`).join(', ')}</p>}
-          {editor.action !== 'delete' && page.table.columns.map((col, index) => {
+          {editor.action !== 'delete' && page.table.columns.map(col => {
+            if (col.read_only) return null
+            const index = page.columns.indexOf(col.name)
             const value = editor.values[col.name] ?? { ...emptyInput, text: editor.row?.[index] == null ? '' : valueText(editor.row[index]) }
             const update = (input: ValueInput) => setEditor({ ...editor, values: { ...editor.values, [col.name]: input } })
             return <div className="db-toolbar" key={col.name}>
@@ -207,7 +230,7 @@ export function DatabaseWorkspace({ projectId, mode, refreshToken, onDatabaseCha
       </>}
     </>}
     {built && mode === 'sql' && <>
-      <div className="sql-query-heading"><strong>쿼리 편집기</strong><span className="muted">실제 SQLite DB · Ctrl + Enter로 조회</span></div>
+      <div className="sql-query-heading"><strong>쿼리 편집기</strong><span className="muted">실제 SQLite · Ctrl + Enter로 조회</span></div>
       <SqlEditor value={sql} label="실제 DB에 실행할 SQL" onChange={next => { setSql(next); setResult(null) }}
         onRun={runQuery} disabled={!!proposal || busy} />
       <div className="db-toolbar">

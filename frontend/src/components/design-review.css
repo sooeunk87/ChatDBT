@@ -1,16 +1,48 @@
 .design-analysis, .diagnosis-panel article, .diagnosis-preview { padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
 .design-analysis { display: grid; gap: 8px; margin: 8px 0 0 34px; font-size: 12px; }
+.design-analysis:is([data-state=conflict], [data-state=ambiguity]) { border-inline-start: 2px solid var(--warning); }
 .design-analysis fieldset { min-width: 0; display: grid; gap: 5px; border: 1px solid var(--line); border-radius: var(--radius); padding: 7px; }
 .design-analysis legend { font-weight: 650; padding: 0 3px; }
 .design-analysis blockquote { padding: 4px 7px; background: var(--inset); border-left: 2px solid var(--edge); }
-.design-analysis textarea { padding: 6px; border: 1px solid var(--line); border-radius: var(--radius); }
 .design-analysis select { width: 100%; }
 .diagnosis-panel { display: grid; align-content: start; gap: 12px; padding: 18px; }
 .diagnosis-panel h1 { font-size: 20px; font-weight: 700; margin-bottom: 6px; }
 .diagnosis-panel h2 { font-size: 15px; font-weight: 660; }
-.diagnosis-panel article, .diagnosis-preview { display: grid; gap: 7px; }
+.diagnosis-panel article, .diagnosis-preview { display: grid; gap: 9px; }
 .diagnosis-panel dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 10px; }
 .diagnosis-panel dd { margin: 0; }
 .diagnosis-panel dt { font-weight: 660; }
-.diagnosis-filters { display: flex; flex-wrap: wrap; gap: 5px; }
 .diagnosis-preview pre { max-height: 220px; overflow: auto; background: var(--inset); padding: 8px; }
+
+.diagnosis-panel header { display: grid; gap: 6px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.diagnosis-panel article { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; padding: 10px 0 14px; }
+.diagnosis-panel article[data-severity=note] { padding-inline-start: 12px; border-inline-start: 2px solid var(--line); }
+.diagnosis-scan { min-height: 94px; display: flex; align-items: center; gap: 12px; padding: 7px 14px; background: var(--surface); border-radius: var(--radius); }
+.diagnosis-scan svg { width: 110px; flex: none; }
+.diagnosis-scan p { margin-top: 4px; color: var(--ink-soft); }
+.diagnosis-lens { animation: diagnosis-search 3.6s ease-in-out infinite; }
+@keyframes diagnosis-search {
+  0%, 100% { transform: translate(0, 0); }
+  30% { transform: translate(42px, 3px); }
+  60% { transform: translate(31px, 22px); }
+  80% { transform: translate(6px, 19px); }
+}
+@media (prefers-reduced-motion: reduce) { .diagnosis-lens { animation: none; } }
+
+.diagnosis-panel h1 { font-size: 18px; margin: 0; }
+.diagnosis-overview { display: flex; align-items: center; justify-content: space-between; min-height: 24px; }
+.diagnosis-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap: 6px; }
+.diagnosis-summary .work-button { display: flex; justify-content: space-between; height: auto; min-height: 42px; gap: 6px; background: var(--inset); font-size: 12px; }
+.diagnosis-summary .work-button[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--focus); background: var(--accent-surface); }
+.diagnosis-summary strong { font-size: 16px; font-variant-numeric: tabular-nums; }
+.diagnosis-summary [data-level=error] strong, article[data-severity=error] .diagnosis-finding-heading > span { color: var(--danger-text); }
+.diagnosis-summary [data-level=warning] strong, article[data-severity=warning] .diagnosis-finding-heading > span { color: var(--warning); }
+.diagnosis-finding-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 10px; }
+.diagnosis-finding-heading > span { background: var(--inset); border-radius: 5px; font-size: 11px; padding: 2px 6px; font-weight: 650; }
+.diagnosis-finding-heading small, .diagnosis-problem { color: var(--ink-soft); }
+.diagnosis-recommendation { background: var(--inset); border-radius: 6px; padding: 8px 10px; }
+.diagnosis-recommendation b { margin-inline-end: 6px; }
+.diagnosis-finding-footer { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 8px; }
+.diagnosis-finding-footer details { flex: 1 1 210px; }
+.diagnosis-finding-footer summary { font-size: 12px; color: var(--ink-soft); cursor: pointer; padding: 6px 0; }
+.diagnosis-finding-footer .work-button { margin-inline-start: auto; }

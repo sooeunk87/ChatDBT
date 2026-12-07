@@ -18,3 +18,22 @@ storage/
 *.sqlite-shm
 *.sqlite-journal
 ui-screenshots/
+
+# Local data and exports
+*.sql
+*.xlsx
+*.xls
+*.xlsm
+*.csv
+*.tsv
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+*.bak
+*.backup
+.cache/
+.pytest_cache/
+.mypy_cache/
+.coverage

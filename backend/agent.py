@@ -5,12 +5,12 @@ import time
 from dataclasses import dataclass, field
 from typing import Literal
 
-from openai import OpenAI
 
 from pydantic import ValidationError
 
 from backend.data import Query, RowBatch, RowChange
 from backend.design import Batch, Design, InitialDesign, OP_FIELDS, Shape, apply_batch, initial_design
+from backend.production import AILimit
 from backend.review import analyze, coverage, structured
 
 
@@ -33,7 +33,8 @@ edit_column에서 DEFAULT 삭제는 clear_default=true를 사용하세요. 새 �
 도구가 errors를 반환하면 원인을 확인해 연관 작업을 함께 수정하거나 사용자에게 알려주세요.
 설계 초안과 실제 DB는 별개입니다. 실제 데이터 요청에는 get_database_schema로 실제 구조를 확인하세요.
 사용자가 실제 DB 구축을 명시적으로 요청한 경우에만 build_database를 호출하세요. 이 도구의 성공 결과가 있어야 구축 완료라고 말할 수 있습니다.
-실제 데이터 조회에는 query_database의 결과만 사용하세요. 조회 SQL과 결과는 화면에 별도로 표시됩니다.
+가져온 DECIMAL과 넓은 정수는 원본 정밀도를 위해 숫자 문자열로 저장될 수 있습니다. 정확한 합계나 정렬을 SQLite CAST나 SUM으로 보장한다고 답하지 마세요.
+실제 데이터 조회 전에 get_database_schema를 호출하고, 답변에는 query_database의 결과만 사용하세요. 조회 SQL과 결과는 화면에 별도로 표시됩니다.
 결과가 비어 있고 잘리지 않았으면 데이터가 없음을 알려 주세요. 잘린 경우 전체 결과인 것처럼 설명하지 마세요.
 단일 행은 propose_row_change, 여러 행 또는 가상 데이터는 propose_row_batch로 한 번에 제안하세요.
 여러 행을 추가할 때는 inserts에 테이블별 columns와 값 배열 rows를 한 번씩 넣으세요. changes는 기본키를 직접 지정한 여러 행 수정·삭제, matching은 조건 변경에 사용합니다. 한 방식만 쓰고 나머지는 [] 또는 null입니다.
@@ -71,6 +72,17 @@ def strict_parameters(model):
                 normalize(child)
 
     schema = model.model_json_schema()
+    definitions = schema.get("$defs", {})
+    sqlite_types = {"INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC"}
+    definitions.pop("NativeColumn", None)
+    definitions.pop("SourceColumn", None)
+    for name in ("ColumnSpec", "ColumnPatch"):
+        properties = definitions.get(name, {}).get("properties", {})
+        properties.pop("native", None)
+        choices = properties.get("type", {})
+        for node in choices.get("anyOf", [choices]):
+            if "enum" in node:
+                node["enum"] = [kind for kind in node["enum"] if kind in sqlite_types]
     normalize(schema)
     return schema
 
@@ -171,7 +183,6 @@ def argument_errors(exc, arguments, model):
 MAX_ROUNDS = 7
 MAX_CALLS = 12
 ROUND_START_WINDOW = 165
-OPENAI_TIMEOUT = 60
 
 
 @dataclass
@@ -186,14 +197,25 @@ class AgentResult:
     analysis: dict | None = None
 
 
-def run_agent(client, model, history, design, database=None, trace=None, pending_quotes=()):
+def run_agent(client, model, history, design, database=None, trace=None, pending_quotes=(), dummy=None):
     context = list(history)
     tools = TOOLS
-    intent = classify_turn(client, model, history) if database else None
+    intent = (TurnIntent(scope="change", actions=["insert"], question=None) if dummy
+              else classify_turn(client, model, history) if database else None)
+    if dummy:
+        context.insert(0, dict(role="developer", content=(
+            f"이번 요청은 {dummy[0]} 테이블에 정확히 {dummy[1]}행의 가상 데이터를 제안하는 작업입니다. "
+            "propose_row_batch에서 synthetic=true와 inserts만 사용하세요. 다른 테이블은 조회만 허용됩니다. "
+            "실제 스키마와 기존 키를 확인하고 필요한 FK 값은 SELECT로 부모 테이블에서 확인하세요. "
+            "AUTOINCREMENT와 생성 컬럼은 생략하고, 생략한 필드는 실제 DEFAULT를 사용합니다. "
+            "CHECK·UNIQUE·NOT NULL을 만족하고 기존 행과 충돌하지 않아야 합니다. 제약을 만족할 수 없으면 원인을 설명하세요."
+        )))
     analysis = None
     if intent and intent.scope == "design":
         try:
             preflight = analyze(client, model, history, design)
+        except AILimit:
+            raise
         except Exception as exc:
             return AgentResult("요구사항 분석을 완료하지 못했습니다. 설계를 변경하지 않았습니다.",
                                errors=[f"설계 전 분석 실패 ({type(exc).__name__})"])
@@ -201,7 +223,14 @@ def run_agent(client, model, history, design, database=None, trace=None, pending
         if preflight.state in ("ambiguity", "conflict"):
             question = preflight.question or "아래 요구사항이 동시에 적용되기 어렵습니다. 적용할 정책을 알려 주세요."
             return AgentResult(question, analysis=analysis)
-        context.insert(0, dict(role="developer", content="확인된 설계 가정: " + json.dumps(preflight.assumptions, ensure_ascii=False)))
+        context.insert(0, dict(role="developer", content=(
+            "확인된 설계 가정: " + json.dumps(preflight.assumptions, ensure_ascii=False)
+            + " 선택적 요구에 입력 강제를 추가하지 마세요. PK가 보장하는 고유성에 UNIQUE를 중복 선언하지 마세요. "
+            "복합 PK의 개별 컬럼을 고유값으로 가정하지 마세요. 이미 결정한 업무 정책을 존중하고 위임된 기술 결정은 직접 "
+            "처리하세요. 이력 컬럼 추가는 자동 복사가 아닙니다. 관련 키, NULL 허용, 참조 정책과 DDL 전체를 확인하세요."
+            + (" 직전 충돌의 관련 구절은 다음과 같습니다. 실제로 교체된 정책만 제외하세요. "
+               + json.dumps(pending_quotes, ensure_ascii=False) if pending_quotes else "")
+        )))
     if intent:
         if intent.scope == "clarify" or (intent.scope == "change" and not intent.actions):
             if trace is not None:
@@ -213,6 +242,8 @@ def run_agent(client, model, history, design, database=None, trace=None, pending
             "change": readable | ROW_PROPOSALS, "build": {"get_database_status", "build_database"},
             "diagnose": {"diagnose_design"},
         }[intent.scope]
+        if dummy:
+            allowed.discard("propose_row_change")
         tools = [tool for tool in TOOLS + DATA_TOOLS if tool["name"] in allowed]
     allowed_names = {tool["name"] for tool in tools}
     draft = design
@@ -224,6 +255,7 @@ def run_agent(client, model, history, design, database=None, trace=None, pending
     proposal = None
     database_read = False
     data_queried = False
+    recover_schema = False
     recover_query = False
     checked_empty = False
     database_built = False
@@ -234,6 +266,12 @@ def run_agent(client, model, history, design, database=None, trace=None, pending
         if time.monotonic() >= deadline:
             break
         tool_choice = "auto"
+        if not failure_limit and recover_schema:
+            tool_choice = {"type": "function", "name": "get_database_schema"}
+            recover_schema = False
+        if (not failure_limit and intent and intent.scope == "read" and round_number == 0
+                and any(table.imported for table in design.tables)):
+            tool_choice = {"type": "function", "name": "get_database_schema"}
         if not failure_limit and intent and intent.scope == "design" and round_number == 0:
             tool_choice = {"type": "function", "name": "get_design"}
         if not failure_limit and intent and intent.scope == "diagnose":
@@ -262,15 +300,15 @@ def run_agent(client, model, history, design, database=None, trace=None, pending
             if not reply:
                 raise ValueError("empty_response")
             if invalid_edit:
-                return AgentResult(reply, errors=errors,
-                                   data_events=data_events)
-            if draft != design and analysis and (not design.tables or analysis["review"] or len(changes) > 1):
+                return AgentResult("검증 오류로 설계를 저장하지 않았습니다." if analysis else reply,
+                                   errors=errors, data_events=data_events, analysis=analysis)
+            if draft != design and analysis:
                 stage = "반영 검사"
-                superseded = pending_quotes if analysis["continuation"] else ()
+                # The reviewer must see prior policies individually to identify genuinely replaced clauses.
                 try:
-                    report, unverified = coverage(client, model, history, draft, superseded)
+                    report, unverified = coverage(client, model, history, draft)
                     repairable = [item.model_dump() for item in report.items
-                                  if item.repairable and item.status in ("missing", "partial")]
+                                  if item.essential and item.repairable and item.status in ("missing", "partial")]
                     if repairable:
                         stage = "후보 보완"
                         patch = structured(client, model, Batch, """
@@ -284,12 +322,20 @@ on_delete, on_update를 모두 지정하세요. 새 외래키에만 target=null�
                         changes.extend(extra)
                         destructive.extend(risk)
                         stage = "보완 후 반영 검사"
-                        report, unverified = coverage(client, model, history, draft, superseded)
+                        report, unverified = coverage(client, model, history, draft)
                     analysis["coverage"] = [item.model_dump() for item in report.items]
                     analysis["unverified"] = unverified
+                except AILimit:
+                    raise
                 except Exception as exc:
                     return AgentResult("요구사항 반영 검사를 완료하지 못했습니다. 설계를 저장하지 않았습니다.",
                                        errors=[f"{stage} 실패 ({type(exc).__name__})"], analysis=analysis)
+                blockers = [item.detail for item in report.items if item.essential and item.status != "covered"]
+                if unverified:
+                    blockers.append("일부 검사 결과의 사용자 원문을 확인하지 못했습니다.")
+                if blockers:
+                    return AgentResult("핵심 요구사항을 반영하지 못해 기존 설계를 유지했습니다.",
+                                       errors=blockers, analysis=analysis)
                 if not design.tables:
                     destructive.clear()
             return AgentResult(reply, draft if draft != design else None, changes, destructive,
@@ -347,6 +393,7 @@ on_delete, on_update를 모두 지정하세요. 새 외래키에만 target=null�
                         if not actions <= set(intent.actions):
                             raise ValueError("현재 요청에서 확인된 작업과 다른 행 변경을 실행할 수 없습니다.")
                     if (call.name == "query_database" or proposing) and not database_read:
+                        recover_schema = bool(intent and intent.scope == "read")
                         raise ValueError("먼저 get_database_schema를 호출해 실제 DB 구조를 확인하세요.")
                     if (call.name == "build_database" or proposing) and (draft != design or proposal):
                         raise ValueError("설계 변경이나 다른 변경 제안은 별도 요청으로 처리하세요.")
@@ -355,14 +402,14 @@ on_delete, on_update를 모두 지정하세요. 새 외래키에만 target=null�
                         database_read = True
                     if call.name == "query_database":
                         data_queried = True
-                        if intent.scope == "change" and not output.get("rows") and not checked_empty:
+                        if not dummy and intent.scope == "change" and not output.get("rows") and not checked_empty:
                             recover_query = True
                     if call.name == "build_database":
-                        database_built = True
+                        database_built = output.get("status") in ("built", "outdated")
                     if proposing:
                         proposal = (output["revision"], arguments, output["preview"])
                         output = {**output, "preview": {key: value for key, value in output["preview"].items() if key != "targets"}}
-                    if call.name in ("query_database", "build_database"):
+                    if not dummy and call.name in ("query_database", "build_database"):
                         data_events.append(dict(tool=call.name, result=output))
                     if call.name == "build_database" or proposing or (call.name == "query_database" and intent.scope == "read"):
                         invalid_edit = False
@@ -382,9 +429,6 @@ on_delete, on_update를 모두 지정하세요. 새 외래키에만 target=null�
                        errors=[*errors, "도구 실행 한도 초과"], data_events=data_events)
 
 
-def openai_agent(history, design, database=None, trace=None, pending_quotes=()):
-    key = os.getenv("OPENAI_API_KEY")
-    if not key:
-        raise RuntimeError("missing_key")
-    with OpenAI(api_key=key, timeout=OPENAI_TIMEOUT, max_retries=0) as client:
-        return run_agent(client, os.getenv("OPENAI_MODEL", "gpt-4.1-mini"), history, design, database, trace, pending_quotes)
+def openai_agent(history, design, database=None, trace=None, pending_quotes=(), dummy=None, *, client_factory):
+    with client_factory() as client:
+        return run_agent(client, os.getenv("OPENAI_MODEL", "gpt-4.1-mini"), history, design, database, trace, pending_quotes, dummy)

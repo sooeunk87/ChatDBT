@@ -2,7 +2,7 @@
 import sqlite3
 from uuid import uuid4
 
-from backend.design import compile_sql, identifier, literal
+from backend.sqlite_dialect import compile_sql, identifier, literal
 
 
 def create_statements(design):

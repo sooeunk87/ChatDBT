@@ -1,0 +1,56 @@
+.graph-tools {
+  position: absolute; z-index: 5; inset: 12px 12px auto;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; pointer-events: none;
+}
+.graph-tools > * { pointer-events: auto; }
+.graph-tools > :last-child { margin-left: auto; }
+.graph-tools-primary { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 4px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--line-subtle); }
+.graph-tools button { min-height: 32px; font-size: 12px; }
+.graph-tools-primary > strong, .graph-tools-primary > span { padding: 5px 7px; background: var(--surface); border-radius: 6px; font-size: 12px; }
+.erd-table header:has(.erd-node-actions) { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+.erd-node-actions, .erd-column-actions { display: flex; flex: none; }
+.erd-node-actions .work-button[data-size=icon], .erd-column-actions .work-button[data-size=icon] { width: 24px; height: 24px; min-height: 0; }
+.erd-table .erd-node-actions .work-button svg { width: 14px; height: 14px; stroke-width: 1.5; }
+.erd-table .erd-column-actions .work-button svg { width: 13px; height: 13px; stroke-width: 1.5; }
+.erd-node-footer { padding: 4px; border-top: 1px solid var(--line-subtle); }
+.erd-node-footer button { width: 100%; min-height: 29px; font-size: 12px; }
+.erd-empty-columns { padding: 8px; color: var(--ink-soft); font-size: 12px; }
+.erd-empty { position: absolute; inset: 0; z-index: 2; pointer-events: none; display: grid; place-items: center; }
+.erd-editor-notices { flex: none; max-height: 25%; overflow: auto; padding: 0 12px; }
+.erd-dialog { padding: 18px 20px; width: min(520px, calc(100% - 26px)); }
+.erd-dialog-wide { width: min(710px, calc(100% - 26px)); }
+.erd-dialog[open] { display: flex; flex-direction: column; animation: appear var(--motion) both; }
+.erd-dialog h2 { margin: 0 0 12px; font-size: 18px; font-weight: 680; }
+.erd-modal-form { display: flex; flex-direction: column; min-height: 0; }
+.erd-modal-body { min-height: 0; overflow: auto; padding: 2px 5px 4px 2px; }
+.erd-modal-body > p { margin-bottom: 10px; }
+.erd-modal-body ul { padding-left: 20px; list-style: disc; margin: 0 0 12px; }
+.erd-dialog .dialog-actions { flex: none; padding-top: 12px; border-top: 1px solid var(--line); }
+.erd-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin-block: 8px 14px; }
+.erd-fields > label { display: grid; min-width: 0; gap: 4px; align-content: start; font-size: 13px; }
+.erd-fields > label > input, .erd-fields > label > select { width: 100%; min-width: 0; }
+.erd-checks { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 16px; }
+.erd-checks label, .erd-column-list label { font-size: 13px; }
+.erd-fieldset, .erd-constraint { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin-block: 9px; min-width: 0; }
+.erd-constraint summary { cursor: pointer; font-weight: 650; }
+.erd-column-list { display: flex; flex-wrap: wrap; gap: 5px 12px; grid-column: 1 / -1; margin-block: 5px; min-width: 0; }
+.erd-column-list > small { flex-basis: 100%; color: var(--ink-soft); }
+.schema-inspector li { padding: 4px 0; border-bottom: 1px solid var(--line-subtle); }
+.schema-inspector p { margin-block: 6px; }
+@media (max-width: 520px) { .erd-fields { grid-template-columns: minmax(0, 1fr); } }
+
+.erd-column-type { position: relative; display: grid; min-width: 48px; max-width: 119px; text-align: right; }
+.erd-column-type code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.erd-column-actions { position: absolute; inset: 50% 0 auto auto; transform: translateY(-50%); opacity: 0; pointer-events: none; }
+.erd-table li:has(.erd-column-actions):is(:hover, :focus-within) { background: var(--hover); }
+.erd-table li:is(:hover, :focus-within) .erd-column-type:has(.erd-column-actions) code { opacity: 0; }
+.erd-table li:is(:hover, :focus-within) .erd-column-actions { opacity: 1; pointer-events: auto; }
+.erd-node-actions button:hover, .erd-column-actions button:hover { background: var(--accent-surface); }
+.erd-node-actions button:last-child:hover, .erd-column-actions button:last-child:hover { color: var(--danger-text); background: var(--danger-surface); }
+
+.erd-dialog .erd-checks { padding-block: 3px; }
+.erd-dialog .erd-fieldset { border-color: var(--line-subtle); }
+.erd-dialog .erd-fieldset > .work-button[data-variant=ghost] { min-height: 28px; }
+
+.erd-table .erd-node-footer .work-button { font-weight: 400; min-height: 26px; color: var(--ink-soft); }
+.erd-table .erd-node-footer .work-button svg { width: 12px; height: 12px; stroke-width: 1.5; }
