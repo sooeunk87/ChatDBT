@@ -3,11 +3,13 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import quote
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
-from backend.importer import MAX_BYTES, analyze
+from backend.importer import MAX_BYTES, ImportPlan, analyze
 from backend.main import create_app
 
 MYSQL = r"""-- MySQL dump 10.13
@@ -55,6 +57,72 @@ class ImportTests(unittest.TestCase):
         response = client.post("/api/imports/analyze", headers={"X-Import-Filename": quote(name)}, content=data)
         self.assertEqual(200, response.status_code, response.text)
         return response.json()
+
+    def test_sqlite_and_dump_into_existing_project_preserve_metadata_and_chat(self):
+        original = self.root / "source.sqlite3"
+        with closing(sqlite3.connect(original)) as db, db:
+            db.executescript(SQLITE)
+            dump = "\n".join(db.iterdump()).encode()
+        with TestClient(create_app(self.root / "workspace.sqlite3", respond=lambda _: "Existing reply")) as client:
+            for filename, payload in (("source.sqlite3", original.read_bytes()), ("source.sql", dump)):
+                with self.subTest(filename=filename):
+                    item = client.post("/api/projects", json={"name": "Existing project"}).json()
+                    base = f"/api/projects/{item['id']}"
+                    turn = client.post(base + "/chat", json={"request_id": str(uuid4()), "message": "Existing message"})
+                    self.assertEqual(turn.status_code, 200, turn.text)
+                    history = client.get(base + "/chat").json()
+                    projects = client.get("/api/projects").json()
+                    report = self.upload(client, filename, payload)
+                    self.assertTrue(report["compatible"], report)
+                    self.assertEqual(client.get(base + "/design").json()["tables"], [])
+                    self.assertEqual(client.get(base + "/database").json()["status"], "unbuilt")
+                    for _ in range(2):
+                        response = client.post(base + "/imports/confirm", json={"token": report["token"]})
+                        self.assertEqual(response.status_code, 201, response.text)
+                        self.assertEqual(response.json(), item)
+                    self.assertEqual(client.get("/api/projects").json(), projects)
+                    self.assertEqual(client.get(base + "/chat").json(), history)
+                    self.assertEqual(client.get(base + "/database").json()["status"], "built")
+                    self.assertEqual(client.get(base + "/database/rows/notes").json()["rows"], [[None], [""], [""]])
+                    self.assertEqual(client.get(base + "/import").json()["filename"], filename)
+                    self.assertEqual(client.get(base + "/design/sql").status_code, 200)
+
+    def test_failed_restore_and_design_saved_during_restore(self):
+        with self.client() as client:
+            item = client.post("/api/projects", json={"name": "Existing project"}).json()
+            base = f"/api/projects/{item['id']}"
+            report = self.upload(client, "source.sql", b"CREATE TABLE source (id INTEGER PRIMARY KEY); INSERT INTO source VALUES (1);")
+            self.assertTrue(report["compatible"], report)
+            request = {"token": report["token"]}
+            with patch.object(ImportPlan, "restore", side_effect=sqlite3.OperationalError("restore failed")):
+                self.assertEqual(client.post(base + "/imports/confirm", json=request).status_code, 409)
+            with patch("backend.main.publish_sqlite", side_effect=OSError("publish failed")):
+                self.assertEqual(client.post(base + "/imports/confirm", json=request).status_code, 409)
+            self.assertEqual(client.get(base + "/design").json()["version"], 0)
+            self.assertIsNone(client.get(base + "/import").json())
+            self.assertEqual(list((self.root / "project-databases").iterdir()), [])
+
+            restore = ImportPlan.restore
+
+            def restore_after_edit(plan, db):
+                edit = client.post(base + "/design/edits", json={
+                    "request_id": str(uuid4()), "version": 0, "operations": [
+                        {"op": "add_table", "name": "kept"},
+                        {"op": "add_column", "table": "kept", "column": {"name": "id", "type": "INTEGER"}},
+                        {"op": "set_keys", "table": "kept", "primary_key": ["id"]},
+                    ],
+                })
+                self.assertEqual(edit.status_code, 200, edit.text)
+                restore(plan, db)
+
+            with patch.object(ImportPlan, "restore", restore_after_edit):
+                self.assertEqual(client.post(base + "/imports/confirm", json=request).status_code, 409)
+            self.assertEqual(client.post(base + "/imports/confirm", json=request).status_code, 409)
+            self.assertEqual([table["name"] for table in client.get(base + "/design").json()["tables"]], ["kept"])
+            self.assertEqual(client.get(base + "/database").json()["status"], "unbuilt")
+            self.assertEqual(client.get("/api/projects").json(), [item])
+            self.assertIsNone(client.get(base + "/import").json())
+            self.assertEqual(list((self.root / "project-databases").iterdir()), [])
 
     def test_sqlite_integration(self):
         original = self.root / "source.sqlite3"

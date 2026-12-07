@@ -115,6 +115,34 @@ class TabularTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()
 
+    def test_csv_and_excel_into_existing_project_and_cancel(self):
+        with TestClient(self.app) as client:
+            for filename, payload in (("demo.csv", csv_fixture()), ("demo.xlsx", workbook_fixture(multi=False))):
+                with self.subTest(filename=filename):
+                    item = client.post("/api/projects", json={"name": "Existing project"}).json()
+                    base = f"/api/projects/{item['id']}"
+                    parsed = self.inspect_file(client, filename, payload)
+                    config = drafts(parsed)
+                    validation = self.validate(client, parsed, tables=config)
+                    self.assertTrue(validation["token"], validation)
+                    cancelled = client.delete(f"/api/tabular/{parsed['ticket']}")
+                    self.assertEqual(cancelled.status_code, 204)
+                    self.assertEqual(client.post(base + "/imports/confirm", json={"token": validation["token"]}).status_code, 409)
+                    self.assertEqual(client.get(base + "/design").json()["tables"], [])
+                    self.assertEqual(client.get(base + "/database").json()["status"], "unbuilt")
+
+                    parsed = self.inspect_file(client, filename, payload)
+                    validation = self.validate(client, parsed, tables=config)
+                    response = client.post(base + "/imports/confirm", json={"token": validation["token"]})
+                    self.assertEqual(response.status_code, 201, response.text)
+                    self.assertEqual(response.json(), item)
+                    table = config[0]["name"]
+                    stored = client.get(base + "/database/rows/" + table).json()
+                    self.assertEqual(len(stored["rows"]), 2)
+                    self.assertEqual([row[0] for row in stored["rows"]],
+                                     [row["values"][0] for row in validation["preview"][0]["rows"]])
+                    self.assertEqual(client.get(base + "/database").json()["status"], "built")
+
     def test_csv_detection_and_lossless_create(self):
         for encoding, delimiter, expected in (("utf-8", ",", "comma"), ("utf-8-sig", ";", "semicolon"),
                                                ("cp949", "\t", "tab")):

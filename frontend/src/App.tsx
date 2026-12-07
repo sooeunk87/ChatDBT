@@ -56,7 +56,7 @@ function changeCounts(changes: string[]) {
 export default function App() {
   const chrome = useWorkspaceChrome()
   const [showGuide, setShowGuide] = useState(() => !isGuideHidden())
-  const [showImport, setShowImport] = useState(false)
+  const [showImport, setShowImport] = useState<boolean | string>(false)
   const guideHelp = useRef<HTMLButtonElement>(null)
   const [projects, setProjects] = useState<Project[]>([])
   const [selected, setSelected] = useState<string | null>(null)
@@ -403,6 +403,7 @@ export default function App() {
               onDatabaseChange={() => { void refreshDatabase(project.id).catch(() => {}); setToast('실제 DB 상태를 갱신했습니다.') }} />
           </div> : project && design ?
             <ErdEditor key={project.id} design={design} projectId={project.id} tableId={tableId} select={setTableId}
+              onImport={() => { if (mayNavigate()) setShowImport(project.id) }}
               blocked={pending || deciding || loadingChat || turns.some(turn => turn.work?.status === 'confirmation' && !turn.work.data_proposal)} databaseState={databaseState}
               onDirty={dirty => { setManualDirty(dirty); if (!dirty) setLeaveNotice(false) }}
               onSaved={(saved, message) => { setDesign(saved); setToast(message) }} />
@@ -514,9 +515,15 @@ export default function App() {
         </div>
       </aside>
 
-      {showImport && <DatabaseImport close={() => setShowImport(false)} openProject={item => {
-        setProjects(items => [item, ...items.filter(row => row.id !== item.id)])
-        select(item.id)
+      {showImport && <DatabaseImport destinationId={typeof showImport === 'string' ? showImport : undefined}
+        close={() => setShowImport(false)} openProject={item => {
+        if (typeof showImport === 'string') {
+          void Promise.all([refreshDesign(item.id), refreshDatabase(item.id)])
+            .catch(reason => { if (active.current === item.id) setError(errorText(reason)) })
+        } else {
+          setProjects(items => [item, ...items.filter(row => row.id !== item.id)])
+          select(item.id)
+        }
         setTab('ERD')
         setShowImport(false)
       }} />}

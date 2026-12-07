@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { CheckCircle2, Database, Upload, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { api, type Project } from '@/lib/api'
+import { confirmFileImport, type Project } from '@/lib/api'
 import type { ImportTarget, TabularOutcome } from './TabularImport'
 
 const TabularImport = lazy(() => import('./TabularImport').then(module => ({ default: module.TabularImport })))
@@ -35,8 +35,9 @@ function FindingItem({ finding }: { finding: Finding }) {
   </li>
 }
 
-export function DatabaseImport({ close, openProject, target, inserted }: {
+export function DatabaseImport({ close, openProject, target, inserted, destinationId }: {
   close: () => void; openProject: (project: Project) => void; target?: ImportTarget
+  destinationId?: string
   inserted?: (counts: { row_count: number; table_count: number }) => void
 }) {
   const modal = useRef<HTMLDialogElement>(null)
@@ -101,12 +102,12 @@ export function DatabaseImport({ close, openProject, target, inserted }: {
   }
 
   async function confirm() {
-    if (inFlight.current || !report?.token || !name.trim() || !accepted) return
+    if (inFlight.current || !report?.token || (!destinationId && !name.trim()) || !accepted) return
     inFlight.current = true
     setPhase('importing')
     setError('')
     try {
-      setCreated(await api<Project>('/imports/confirm', 'POST', { token: report.token, name: name.trim() }))
+      setCreated(await confirmFileImport(report.token, name.trim(), destinationId))
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : '가져오기에 실패했습니다.')
     } finally {
@@ -145,7 +146,7 @@ export function DatabaseImport({ close, openProject, target, inserted }: {
           {!target && <small>MariaDB·MySQL 덤프는 SQLite로 변환되며, 일부 데이터베이스 전용 기능은 지원되지 않을 수 있습니다.</small>}
         </div>
         {tabular && <Suspense fallback={<p role="status">가져오기 설정을 불러오고 있습니다…</p>}>
-          <TabularImport key={pick} file={file!} name={name} target={target} close={close}
+          <TabularImport key={pick} file={file!} name={name} target={target} destinationId={destinationId} close={close}
             openProject={openProject} inserted={inserted} onBusy={setTabBusy} onResult={setTabResult} />
         </Suspense>}
         {report && <section className="import-report" aria-label="호환성 검사 결과">
@@ -165,18 +166,18 @@ export function DatabaseImport({ close, openProject, target, inserted }: {
           </div>
         </section>}
         {error && <p className="import-error" role="alert">{error}</p>}
-        {phase && <p role="status">{phase === 'analyzing' ? '파일 구조와 데이터를 분석하고 있습니다…' : '새 프로젝트에 데이터를 저장하고 있습니다…'}</p>}
+        {phase && <p role="status">{phase === 'analyzing' ? '파일 구조와 데이터를 분석하고 있습니다…' : destinationId ? '현재 프로젝트에 데이터를 저장하고 있습니다…' : '새 프로젝트에 데이터를 저장하고 있습니다…'}</p>}
       </>}
     </div>
     {report?.compatible && !created && <div className="import-approval">
-      <label className="import-name">새 프로젝트 이름
+      {!destinationId && <label className="import-name">새 프로젝트 이름
         <input value={name} onChange={event => setName(event.target.value)} maxLength={80} disabled={!!phase} />
-      </label>
+      </label>}
       <label className="import-confirm"><input type="checkbox" checked={accepted} disabled={!!phase}
-        onChange={event => setAccepted(event.target.checked)} /> 검사 결과를 확인했으며 새 프로젝트로 가져옵니다.</label>
+        onChange={event => setAccepted(event.target.checked)} /> 검사 결과를 확인했으며 {destinationId ? '현재 프로젝트에' : '새 프로젝트로'} 가져옵니다.</label>
       <p id="import-approval-hint" className="muted" aria-live="polite">{!accepted
         ? '확인란을 선택하면 가져오기를 진행할 수 있습니다.'
-        : !name.trim() ? '새 프로젝트 이름을 입력해 주세요.' : ''}</p>
+        : !destinationId && !name.trim() ? '새 프로젝트 이름을 입력해 주세요.' : ''}</p>
     </div>}
     {!tabResult && <div className="import-actions">
       {created ? <Button onClick={dismiss}>프로젝트 열기</Button> : <>
@@ -184,7 +185,7 @@ export function DatabaseImport({ close, openProject, target, inserted }: {
         {!tabular && !target && <Button variant={report?.compatible ? 'outline' : 'default'} disabled={!file || !!phase} onClick={analyzeFile}>
           {report ? '다시 분석' : '파일 분석'}
         </Button>}
-        {report?.compatible && <Button disabled={!name.trim() || !accepted || !!phase} aria-describedby="import-approval-hint" onClick={confirm}>가져오기</Button>}
+        {report?.compatible && <Button disabled={(!destinationId && !name.trim()) || !accepted || !!phase} aria-describedby="import-approval-hint" onClick={confirm}>가져오기</Button>}
       </>}
     </div>}
   </dialog>

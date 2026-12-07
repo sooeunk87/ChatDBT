@@ -71,10 +71,11 @@ function deletion(tables: Table[], target: Table, column?: Column) {
   return { kept, impacts: [...new Set(impacts)] }
 }
 
-export function ErdEditor({ design, projectId, tableId, select, blocked, databaseState, onDirty, onSaved }: {
+export function ErdEditor({ design, projectId, tableId, select, blocked, databaseState, onDirty, onSaved, onImport }: {
   design: Design; projectId: string; tableId: string | null; select: (id: string | null) => void;
   blocked: boolean; databaseState: string | null; onDirty: (dirty: boolean) => void;
   onSaved: (design: Design, message: string) => void
+  onImport: () => void
 }) {
   const [session, setSession] = useState<{ base: Design; tables: Table[] } | null>(null)
   const [modal, setModal] = useState<EditorModal | null>(null)
@@ -138,7 +139,8 @@ export function ErdEditor({ design, projectId, tableId, select, blocked, databas
 
   const removal = modal?.kind === 'delete' ? deletion(tables, modal.table, modal.column) : null
   return <div className="design-editor">
-    <Diagram projectId={projectId} tables={tables} tableId={tableId} onSelect={select} action={session ? action : undefined} tools={session ? <>
+    <Diagram projectId={projectId} tables={tables} tableId={tableId} onSelect={select} action={session ? action : undefined}
+      onImport={!design.tables.length && databaseState === 'unbuilt' ? onImport : undefined} tools={session ? <>
       <strong>편집 모드</strong>
       <Button variant="outline" disabled={busy} onClick={() => setModal({ kind: 'table' })}><Plus /> 테이블 추가</Button>
       <span className="muted" aria-live="polite">변경 {count}건</span>

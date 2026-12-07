@@ -39,8 +39,13 @@ class ProjectInput(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 
 
-class ImportInput(ProjectInput):
+class ImportToken(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     token: UUID
+
+
+class ImportInput(ProjectInput, ImportToken):
+    pass
 
 
 class ChatInput(BaseModel):
@@ -268,30 +273,50 @@ def create_app(db_path=None, respond=None, static_path=None, *, agent=openai_age
 
     @app.post("/api/imports/confirm", status_code=201)
     def confirm_import(payload: ImportInput):
-        token = str(payload.token)
+        return restore_import(str(payload.token), name=payload.name)
+
+    @app.post("/api/projects/{project_id}/imports/confirm", status_code=201)
+    def confirm_project_import(project_id: str, payload: ImportToken):
+        return restore_import(str(payload.token), target_id=project_id)
+
+    def empty_import_version(conn, project_id):
+        project(conn, project_id)
+        version, design = load_design(conn, project_id)
+        if design.tables or data.has_database(project_id):
+            raise HTTPException(409, "설계된 테이블이나 구축된 DB가 없는 프로젝트에만 가져올 수 있습니다.")
+        return version
+
+    def restore_import(token, *, name=None, target_id=None):
         with import_lock:
             with transaction() as conn:
                 existing = conn.execute("SELECT project_id FROM project_imports WHERE token=?", (token,)).fetchone()
                 if existing:
+                    if target_id is not None and existing["project_id"] != target_id:
+                        raise HTTPException(409, "이미 다른 프로젝트에서 사용한 가져오기입니다.")
                     return project(conn, existing["project_id"])
+                version = empty_import_version(conn, target_id) if target_id is not None else 0
             entry = pending_imports.get(token)
             if not entry or entry[0] <= time.monotonic():
                 pending_imports.pop(token, None)
                 raise HTTPException(409, "분석 결과가 만료됐습니다. 파일을 다시 분석해 주세요.")
             plan = entry[1]
-            project_id = str(uuid4())
+            project_id = target_id if target_id is not None else str(uuid4())
             path = data.path(project_id)
             linked = False
             try:
                 data.root.mkdir(parents=True, exist_ok=True)
-                with TemporaryDirectory(dir=data.root, prefix=".import-") as staging:
+                with TemporaryDirectory(dir=data.root, prefix=".import-", ignore_cleanup_errors=True) as staging:
                     staged = ProjectData(Path(staging))
-                    staged.build(project_id, 1, plan.design)
+                    staged.build(project_id, version + 1, plan.design)
                     with staged.connect(project_id, write=True) as db:
                         plan.restore(db)
                     with transaction() as conn:
-                        conn.execute("INSERT INTO projects(id,name) VALUES(?,?)", (project_id, payload.name))
-                        store_design(conn, project_id, 0, plan.design)
+                        conn.execute("BEGIN IMMEDIATE")
+                        if target_id is None:
+                            conn.execute("INSERT INTO projects(id,name) VALUES(?,?)", (project_id, name))
+                        elif empty_import_version(conn, project_id) != version:
+                            raise HTTPException(409, "가져오는 동안 설계가 변경됐습니다. 다시 시도해 주세요.")
+                        store_design(conn, project_id, version, plan.design)
                         conn.execute("INSERT INTO project_imports(project_id,token,report) VALUES(?,?,?)",
                                      (project_id, token, json.dumps(plan.report, ensure_ascii=False)))
                         result = project(conn, project_id)

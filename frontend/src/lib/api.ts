@@ -40,3 +40,9 @@ export async function api<T>(path: string, method = 'GET', body?: object): Promi
   if (data === null) throw new Error('서버 답변을 읽지 못했습니다.')
   return data as T
 }
+
+export function confirmFileImport(token: string, name: string, destinationId?: string) {
+  return destinationId
+    ? api<Project>('/projects/' + destinationId + '/imports/confirm', 'POST', { token })
+    : api<Project>('/imports/confirm', 'POST', { token, name })
+}

@@ -16,6 +16,7 @@
 .erd-node-footer button { width: 100%; min-height: 29px; font-size: 12px; }
 .erd-empty-columns { padding: 8px; color: var(--ink-soft); font-size: 12px; }
 .erd-empty { position: absolute; inset: 0; z-index: 2; pointer-events: none; display: grid; place-items: center; }
+.erd-empty button { pointer-events: auto; }
 .erd-editor-notices { flex: none; max-height: 25%; overflow: auto; padding: 0 12px; }
 .erd-dialog { padding: 18px 20px; width: min(520px, calc(100% - 26px)); }
 .erd-dialog-wide { width: min(710px, calc(100% - 26px)); }

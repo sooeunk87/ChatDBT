@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Background, Controls, Handle, Position, ReactFlow, useNodesState, useUpdateNodeInternals, type Edge, type Node, type NodeProps,
   type ReactFlowInstance, type Viewport, type XYPosition } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { Copy, Download, LayoutGrid, Pencil, Plus, Table2, Trash2 } from 'lucide-react'
+import { Copy, Download, LayoutGrid, Pencil, Plus, Table2, Trash2, Upload } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { api, type SqlDialect } from "@/lib/api"
 import { SqlEditor } from './SqlEditor'
@@ -164,9 +164,9 @@ function graph(tables: Table[], viewport = { width: 1000, height: 650 },
   return { nodes, edges }
 }
 
-export function Diagram({ tables, onSelect, projectId, tableId, action, tools }: {
+export function Diagram({ tables, onSelect, projectId, tableId, action, tools, onImport }: {
   tables: Table[]; onSelect: (id: string) => void; projectId: string; tableId: string | null;
-  action?: ErdAction; tools: ReactNode
+  action?: ErdAction; tools: ReactNode; onImport?: () => void
 }) {
   const [preference] = useState(() => {
     const cached = layouts.get(projectId)
@@ -232,7 +232,9 @@ export function Diagram({ tables, onSelect, projectId, tableId, action, tools }:
   return <div className="design-graph" ref={bounds}>
     <div className="graph-tools"><div className="graph-tools-primary">{tools}</div><Button variant="outline" disabled={!tables.length} onClick={autoLayout}><LayoutGrid /> 자동 배치</Button></div>
     {!tables.length && <div className="erd-empty"><div className="empty-workspace"><span className="empty-icon"><Table2 size={23} /></span>
-      <h1>아직 테이블이 없습니다</h1><p>{editing ? '테이블을 추가해 설계를 시작하세요.' : 'DBT에게 설계를 요청하거나 편집 모드에서 테이블을 추가하세요.'}</p></div></div>}
+      <h1>아직 테이블이 없습니다</h1><p>{editing ? '테이블을 추가해 설계를 시작하세요.' : 'DBT에게 설계를 요청하거나 편집 모드에서 테이블을 추가하세요.'}</p>
+      {onImport && <Button variant="outline" onClick={onImport}><Upload /> 기존 데이터 가져오기</Button>}
+    </div></div>}
     <ReactFlow<TableNode, Edge> nodes={shownNodes} edges={shownEdges} nodeTypes={nodeTypes} onNodesChange={onNodesChange}
       onInit={instance => {
         flow.current = instance

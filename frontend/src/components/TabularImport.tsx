@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
-import { api, type Project } from '@/lib/api'
+import { api, confirmFileImport, type Project } from '@/lib/api'
 
 const types = ['TEXT', 'INTEGER', 'REAL', 'NUMERIC', 'BOOLEAN', 'DATE', 'TIME', 'DATETIME']
 type Row = { row: number; values: (string | null)[] }
@@ -54,8 +54,8 @@ function Errors({ errors, count }: { errors: Problem[]; count: number }) {
   </div>
 }
 
-export function TabularImport({ file, name, target, close, openProject, inserted, onBusy, onResult }: {
-  file: File; name: string; target?: ImportTarget; close: () => void
+export function TabularImport({ file, name, target, destinationId, close, openProject, inserted, onBusy, onResult }: {
+  file: File; name: string; target?: ImportTarget; destinationId?: string; close: () => void
   openProject: (project: Project) => void; inserted?: (counts: Counts) => void; onBusy: (busy: boolean) => void; onResult: (result: TabularOutcome) => void
 }) {
   const csv = /\.csv$/i.test(file.name)
@@ -180,7 +180,7 @@ export function TabularImport({ file, name, target, close, openProject, inserted
       }
       result = { counts: body }
     } else {
-      const project = await api<Project>('/imports/confirm', 'POST', { name: projectName.trim(), token: validation.token })
+      const project = await confirmFileImport(validation.token, projectName.trim(), destinationId)
       result = { counts: validation, project }
     }
     setDone(result); onResult(result)
@@ -286,8 +286,8 @@ export function TabularImport({ file, name, target, close, openProject, inserted
           {label(link)} → {label({ sheet: link.parent_sheet, column: link.parent_column })}
           <Button variant="ghost" disabled={busy} onClick={() => { setLinks(links.filter((_, j) => i !== j)); setValidation(null) }}>제거</Button>
         </li>)}</ul>}
-        <label>새 프로젝트 이름 <input value={projectName} maxLength={80} disabled={busy}
-          onChange={event => setProjectName(event.target.value)} /></label>
+        {!destinationId && <label>새 프로젝트 이름 <input value={projectName} maxLength={80} disabled={busy}
+          onChange={event => setProjectName(event.target.value)} /></label>}
       </>}
       <div className="db-toolbar">
         <Button variant="outline" disabled={busy || !selected.length} onClick={() => void run('값과 SQLite 제약조건을 검증하고 있습니다…', validate)}>가져오기 검증</Button>
@@ -299,8 +299,8 @@ export function TabularImport({ file, name, target, close, openProject, inserted
       <Errors errors={validation.errors} count={validation.error_count} />
       {validation.preview.map(item => <details key={item.table}><summary>{item.table} · 등록 예정 값</summary>
         <Preview columns={item.columns} rows={item.rows} errors={[]} /></details>)}
-      <Button disabled={busy || !validation.token || (!target && !projectName.trim())}
-        onClick={() => void run('데이터를 저장하고 있습니다…', confirm)}>{target ? '일괄 등록 확정' : '새 프로젝트로 가져오기'}</Button>
+      <Button disabled={busy || !validation.token || (!target && !destinationId && !projectName.trim())}
+        onClick={() => void run('데이터를 저장하고 있습니다…', confirm)}>{target ? '일괄 등록 확정' : destinationId ? '현재 프로젝트에 가져오기' : '새 프로젝트로 가져오기'}</Button>
     </section>}
     {status && <p role="status">{status}</p>}
     {error && <p role="alert" className="notice">{error}</p>}
