@@ -98,6 +98,8 @@ select { max-width: 100%; }
 .empty-icon { display: grid; place-items: center; width: 54px; height: 54px; margin: 0 auto 17px; color: var(--accent-text); background: var(--accent-surface); border-radius: 14px; }
 .empty-workspace h1 { margin: 0; font-size: 24px; letter-spacing: -.035em; font-weight: 700; }
 .empty-workspace p { margin: 7px 0 15px; color: var(--ink-soft); line-height: 1.55; }
+.empty-workspace:has(.start-actions) { min-width: 0; max-width: 100%; }
+.empty-workspace:has(.start-actions) :is(h1, p) { word-break: keep-all; overflow-wrap: anywhere; }
 .design-editor, .db-panel { flex: 1; width: 100%; min-width: 0; min-height: 0; animation: appear 150ms ease both; }
 .design-editor { display: flex; flex-direction: column; overflow: hidden; }
 .design-graph { position: relative; flex: 1; min-height: 0; }
@@ -284,8 +286,6 @@ dialog::backdrop { background: var(--scrim); }
 .db-scroll tbody tr.tabular-invalid { color: var(--danger-text); background: var(--danger-surface); }
 
 .start-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 5px; }
-
-.empty-workspace:has(.start-actions) p { max-width: 42rem; text-wrap: balance; word-break: keep-all; }
 
 .import-dialog.import-reviewed[open] { grid-template-rows: auto minmax(0, 1fr) auto auto; height: min(670px, 92dvh); }
 .import-reviewed .import-content { display: flex; flex-direction: column; overflow: hidden; }
