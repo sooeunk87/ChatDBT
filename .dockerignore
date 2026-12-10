@@ -32,3 +32,17 @@
 **/*.gz
 **/*.bak
 **/*.backup
+
+# Local credentials and private keys
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/.npmrc
+**/.netrc
+**/_netrc
+**/.pypirc
+**/credentials.json
+**/service-account.json
+**/.aws
+**/.ssh
